@@ -114,7 +114,9 @@ impl<
     const REPLAY_WORDS: usize,
 > TailboneNode<'a, S, C, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS, MTU, BUF_SIZE, REPLAY_WORDS>
 {
-    #[allow(clippy::too_many_arguments)]
+    // `NodeError` embeds inline `heapless::String` diagnostics and cannot be boxed
+    // in a `no_std` build without `alloc`; see the `large_enum_variant` allow on it.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub async fn connect<Conn, U, Clk>(
         connector: &mut Conn,
         udp: &mut U,
