@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same ref supersedes runs still in flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rustfmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # `imports_granularity` in rustfmt.toml is nightly-only; on stable rustfmt
+      # skips it with a warning, so the check is pinned to a nightly. Bump the
+      # date below together with a reformat when adopting a newer nightly.
+      - name: Install nightly rustfmt
+        run: >-
+          rustup toolchain install nightly-2026-11-02
+          --profile minimal --component rustfmt --no-self-update
+
+      - name: Check formatting
+        run: cargo +nightly-2026-11-02 fmt --all --check
+
+  clippy:
+    name: clippy (${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # `stable`, plus the MSRV of the crates that uphold it (`rust-version`
+        # in Cargo.toml). Every crate here declares 1.91, so no job excludes
+        # anything; a crate that drops to a lower MSRV needs a new row instead.
+        include:
+          - rust: stable
+          - rust: "1.91"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ matrix.rust }}
+        run: >-
+          rustup toolchain install ${{ matrix.rust }}
+          --profile minimal --component clippy --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (all features)
+        run: >-
+          cargo +${{ matrix.rust }} clippy
+          --workspace --all-targets --all-features
+          -- -D warnings
+
+      - name: Clippy (no_std, default features off)
+        run: >-
+          cargo +${{ matrix.rust }} clippy -p tailbone-proto
+          --all-targets --no-default-features -- -D warnings
