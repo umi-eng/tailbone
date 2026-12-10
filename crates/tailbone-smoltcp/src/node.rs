@@ -1,0 +1,672 @@
+use core::net::IpAddr;
+use core::net::SocketAddr;
+use embassy_futures::select::Either;
+use embassy_futures::select::Either3;
+use embassy_futures::select::select;
+use embassy_futures::select::select3;
+use managed::ManagedSlice;
+use smoltcp::iface::Config as IfaceConfig;
+use smoltcp::iface::Interface;
+use smoltcp::iface::SocketSet;
+use smoltcp::wire::HardwareAddress;
+use smoltcp::wire::IpCidr;
+use smoltcp::wire::Ipv4Address;
+use smoltcp::wire::Ipv4Cidr;
+#[cfg(feature = "proto-ipv6")]
+use smoltcp::wire::Ipv6Address;
+#[cfg(feature = "proto-ipv6")]
+use smoltcp::wire::Ipv6Cidr;
+use tailbone_client::ClientConfig;
+use tailbone_client::ControlClient;
+use tailbone_client::ControlClientError;
+use tailbone_client::ControlUrl;
+use tailbone_client::DerpClient;
+use tailbone_client::DerpClientError;
+use tailbone_client::DerpEvent;
+use tailbone_client::MagicRouter;
+use tailbone_client::SendPath;
+use tailbone_client::router::encode_src_addr;
+use tailbone_proto::Clock;
+use tailbone_proto::DerpMap;
+use tailbone_proto::DiscoPrivate;
+use tailbone_proto::MapUpdate;
+use tailbone_proto::NodePrivate;
+use tailbone_proto::NodePublic;
+use tailbone_proto::PeerTable;
+use tailbone_proto::SelfNode;
+use tailbone_proto::TcpConnector;
+use tailbone_proto::TcpStream;
+use tailbone_proto::UdpTransport;
+use tailbone_proto::disco;
+use tailbone_proto::stun;
+use wg_proto::Crypto;
+use wg_proto::Duration;
+use wg_proto::HANDSHAKE_INIT_SIZE;
+use wg_proto::HANDSHAKE_RESP_SIZE;
+use wg_proto::Random;
+use wg_proto::Tunnel;
+use wg_smoltcp::DEFAULT_MTU;
+use wg_smoltcp::IngestResult;
+use wg_smoltcp::WgDevice;
+use wg_smoltcp::to_smoltcp_instant;
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum NodeError<CE, SE, UE> {
+    Control(ControlClientError<CE, SE>),
+    Derp(DerpClientError<CE, SE>),
+    Udp(UE),
+    RegistrationRejected(heapless::String<128>),
+    NeedsInteractiveAuth(heapless::String<256>),
+}
+
+impl<CE, SE, UE> From<ControlClientError<CE, SE>> for NodeError<CE, SE, UE> {
+    fn from(e: ControlClientError<CE, SE>) -> Self {
+        Self::Control(e)
+    }
+}
+
+pub struct TailboneNode<
+    'a,
+    S: TcpStream,
+    C: Crypto,
+    const MAX_PEERS: usize = 16,
+    const MAX_IPS: usize = 8,
+    const MAX_EPS: usize = 8,
+    const MAX_REGIONS: usize = 16,
+    const MTU: usize = DEFAULT_MTU,
+    const BUF_SIZE: usize = 1488,
+    const REPLAY_WORDS: usize = 32,
+> {
+    pub wg: WgDevice<'a, C, MTU, BUF_SIZE, REPLAY_WORDS>,
+    pub iface: Interface,
+    pub peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+    pub router: MagicRouter<MAX_EPS>,
+    pub control: ControlClient<S, C>,
+    pub derp: Option<DerpClient<S>>,
+    pub derp_map: DerpMap<MAX_REGIONS>,
+    pub self_node: SelfNode,
+    node_priv: NodePrivate,
+    disco_priv: DiscoPrivate,
+    map_buf: ManagedSlice<'a, u8>,
+    udp_rx_buf: [u8; 2048],
+    derp_rx_buf: [u8; 2048],
+    preferred_derp: u16,
+    derp_tls_override: Option<bool>,
+    control_host: heapless::String<64>,
+    control_port: u16,
+    control_tls: bool,
+    capability_version: u16,
+    hostname: heapless::String<64>,
+    os: heapless::String<32>,
+}
+
+impl<
+    'a,
+    S: TcpStream,
+    C: Crypto + Clone,
+    const MAX_PEERS: usize,
+    const MAX_IPS: usize,
+    const MAX_EPS: usize,
+    const MAX_REGIONS: usize,
+    const MTU: usize,
+    const BUF_SIZE: usize,
+    const REPLAY_WORDS: usize,
+> TailboneNode<'a, S, C, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS, MTU, BUF_SIZE, REPLAY_WORDS>
+{
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect<Conn, U, Clk>(
+        connector: &mut Conn,
+        udp: &mut U,
+        clock: &Clk,
+        mut crypto: C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+        tunnel: Tunnel<'a, C, REPLAY_WORDS>,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+        map_buf: ManagedSlice<'a, u8>,
+    ) -> Result<Self, NodeError<Conn::Error, S::Error, U::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+        U: UdpTransport,
+        Clk: Clock,
+    {
+        let url = ControlUrl::parse(cfg.control_url)
+            .ok_or(NodeError::Control(ControlClientError::InvalidUrl))?;
+
+        let mut control =
+            ControlClient::<S, C>::connect(connector, crypto.clone(), rng, cfg).await?;
+
+        let reg = control.register::<Conn::Error>(cfg, &mut crypto, None).await?;
+        if !reg.error.is_empty() {
+            return Err(NodeError::RegistrationRejected(reg.error));
+        }
+        if !reg.machine_authorized && !reg.auth_url.is_empty() {
+            return Err(NodeError::NeedsInteractiveAuth(reg.auth_url));
+        }
+
+        let local_node_pub = cfg.node_key.public(&mut crypto);
+        let local_disco_pub = cfg.disco_key.public(&mut crypto);
+        let mut router = MagicRouter::<MAX_EPS>::new(
+            local_node_pub,
+            local_disco_pub,
+            cfg.allow_direct,
+            cfg.allow_derp,
+        );
+        if cfg.allow_direct
+            && let Some(local) = udp.local_addr()
+        {
+            router.add_self_endpoint(local);
+        }
+
+        let _stream_id = control
+            .start_map_poll::<Conn::Error>(cfg, &mut crypto, &router.self_endpoints, 0)
+            .await?;
+
+        let mut wg = WgDevice::new(tunnel);
+        let iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut wg,
+            to_smoltcp_instant(clock.now()),
+        );
+
+        let mut control_host = heapless::String::new();
+        let _ = control_host.push_str(url.host);
+        let mut hostname = heapless::String::new();
+        let _ = hostname.push_str(cfg.hostname);
+        let mut os = heapless::String::new();
+        let _ = os.push_str(cfg.os);
+
+        let mut node = Self {
+            wg,
+            iface,
+            peers,
+            router,
+            control,
+            derp: None,
+            derp_map: DerpMap::default(),
+            self_node: SelfNode::default(),
+            node_priv: cfg.node_key.clone(),
+            disco_priv: cfg.disco_key.clone(),
+            map_buf,
+            udp_rx_buf: [0u8; 2048],
+            derp_rx_buf: [0u8; 2048],
+            preferred_derp: 0,
+            derp_tls_override: cfg.derp_tls_override,
+            control_host,
+            control_port: url.port,
+            control_tls: url.tls,
+            capability_version: cfg.capability_version,
+            hostname,
+            os,
+        };
+
+        // Wait for the initial netmap containing our Tailscale IP + DERPMap + peers.
+        loop {
+            let update: MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS> = node
+                .control
+                .next_map_update::<Conn::Error, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
+                    &mut node.map_buf,
+                )
+                .await?;
+            let got_self = update.self_node.is_some();
+            node.apply_map_update(&update);
+            if got_self || !node.self_node.addresses.is_empty() {
+                break;
+            }
+        }
+
+        // Connect to home/first DERP region if enabled.
+        if cfg.allow_derp {
+            node.ensure_derp_connected(connector, &mut crypto, rng, cfg).await;
+        }
+
+        // Send an initial STUN probe if direct UDP is enabled and a STUN node exists.
+        if cfg.allow_direct {
+            node.send_stun_probe(udp, rng).await;
+        }
+
+        Ok(node)
+    }
+
+    async fn ensure_derp_connected<Conn>(
+        &mut self,
+        connector: &mut Conn,
+        crypto: &mut C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+    ) where
+        Conn: TcpConnector<Stream = S>,
+    {
+        if self.derp.is_some() {
+            return;
+        }
+        let target = if self.self_node.home_derp != 0 {
+            self.derp_map.find_region(self.self_node.home_derp)
+        } else {
+            None
+        }
+        .or_else(|| self.derp_map.first_derp_region())
+        .cloned();
+
+        let Some(region) = target else {
+            return;
+        };
+        let host = region.node.host_name.as_str();
+        let port = region.node.effective_derp_port();
+        let tls = self.derp_tls_override.unwrap_or_else(|| {
+            if !self.control_tls && host == self.control_host.as_str() && port == self.control_port
+            {
+                false
+            } else {
+                port != 80
+            }
+        });
+
+        if let Ok(client) = DerpClient::connect(
+            connector,
+            crypto,
+            rng,
+            region.region_id,
+            host,
+            port,
+            tls,
+            &self.node_priv,
+        )
+        .await
+        {
+            self.preferred_derp = region.region_id;
+            self.derp = Some(client);
+            let _ = self
+                .control
+                .send_endpoint_update::<Conn::Error>(
+                    cfg,
+                    crypto,
+                    &self.router.self_endpoints,
+                    self.preferred_derp,
+                )
+                .await;
+        }
+    }
+
+    async fn send_stun_probe<U: UdpTransport>(&mut self, udp: &mut U, rng: &mut impl Random) {
+        let Some(region) = self.derp_map.first_derp_region() else {
+            return;
+        };
+        let Some(stun_port) = region.node.effective_stun_port() else {
+            return;
+        };
+        let ip = region.node.ipv4.or_else(|| region.node.host_name.as_str().parse().ok());
+        let Some(ip) = ip else {
+            return;
+        };
+        let req = self.router.build_stun_probe(rng);
+        let _ = udp.send_to(&req, SocketAddr::new(IpAddr::V4(ip), stun_port)).await;
+    }
+
+    pub fn apply_map_update(
+        &mut self,
+        update: &MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
+    ) {
+        if let Some(ref sn) = update.self_node {
+            self.self_node = sn.clone();
+            self.apply_self_addresses();
+        }
+        if let Some(ref dm) = update.derp_map {
+            self.derp_map = dm.clone();
+        }
+        self.peers.apply_update(self.wg.tunnel_mut(), &self.node_priv, &self.disco_priv, update);
+    }
+
+    fn apply_self_addresses(&mut self) {
+        let mut first_v4 = None;
+        #[cfg(feature = "proto-ipv6")]
+        let mut first_v6 = None;
+
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            for cidr in &self.self_node.addresses {
+                match cidr.addr {
+                    #[cfg(feature = "proto-ipv4")]
+                    IpAddr::V4(v4) => {
+                        let smol_ip = Ipv4Address::from_octets(v4.octets());
+                        if first_v4.is_none() {
+                            first_v4 = Some(smol_ip);
+                        }
+                        let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(smol_ip, cidr.prefix_len)));
+                    }
+                    #[cfg(feature = "proto-ipv6")]
+                    IpAddr::V6(v6) => {
+                        let smol_ip = Ipv6Address::from_octets(v6.octets());
+                        if first_v6.is_none() {
+                            first_v6 = Some(smol_ip);
+                        }
+                        let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(smol_ip, cidr.prefix_len)));
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => {}
+                }
+            }
+        });
+
+        #[cfg(feature = "proto-ipv4")]
+        if let Some(gw) = first_v4 {
+            let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+        }
+        #[cfg(feature = "proto-ipv6")]
+        if let Some(gw) = first_v6 {
+            let _ = self.iface.routes_mut().add_default_ipv6_route(gw);
+        }
+    }
+
+    /// Pumps the inner smoltcp stack, WireGuard timers, and awaits the next control/DERP/UDP/timer event.
+    pub async fn step<U, Clk>(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        udp: &mut U,
+        clock: &Clk,
+        rng: &mut impl Random,
+        max_wait: Duration,
+    ) where
+        U: UdpTransport,
+        Clk: Clock,
+    {
+        self.pump_inner_and_timers(sockets, udp, clock, rng).await;
+
+        let now = clock.now();
+        let mut wait = max_wait;
+        if let Some(dl) = self.wg.next_deadline() {
+            let rem = dl.saturating_duration_since(now);
+            if rem < wait {
+                wait = rem;
+            }
+        }
+        if let Some(smol_delay) = self.iface.poll_delay(to_smoltcp_instant(now), sockets) {
+            let d = Duration::from_millis(smol_delay.total_millis());
+            if d < wait {
+                wait = d;
+            }
+        }
+
+        // Wait for the earliest of: UDP RX, DERP RX, Control MapUpdate, or timer tick.
+        if self.derp.is_some() {
+            let udp_fut = udp.recv_from(&mut self.udp_rx_buf);
+            let derp_ref = self.derp.as_mut().unwrap();
+            let derp_fut = derp_ref.recv_event::<()>(&mut self.derp_rx_buf);
+            let ctrl_or_timer = select(
+                self.control.next_map_update::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
+                    &mut self.map_buf,
+                ),
+                clock.sleep(wait),
+            );
+            match select3(udp_fut, derp_fut, ctrl_or_timer).await {
+                Either3::First(Ok((n, src))) => {
+                    self.handle_udp_packet(n, src, sockets, udp, clock, rng).await;
+                }
+                Either3::First(Err(_)) => {}
+                Either3::Second(Ok(ev)) => {
+                    self.handle_derp_event(ev, sockets, udp, clock, rng).await;
+                }
+                Either3::Second(Err(_)) => {
+                    self.derp = None;
+                }
+                Either3::Third(Either::First(Ok(update))) => {
+                    self.apply_map_update(&update);
+                }
+                Either3::Third(Either::First(Err(_))) => {}
+                Either3::Third(Either::Second(())) => {}
+            }
+        } else {
+            let udp_fut = udp.recv_from(&mut self.udp_rx_buf);
+            let ctrl_fut = self
+                .control
+                .next_map_update::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(&mut self.map_buf);
+            let timer_fut = clock.sleep(wait);
+            match select3(udp_fut, ctrl_fut, timer_fut).await {
+                Either3::First(Ok((n, src))) => {
+                    self.handle_udp_packet(n, src, sockets, udp, clock, rng).await;
+                }
+                Either3::First(Err(_)) => {}
+                Either3::Second(Ok(update)) => {
+                    self.apply_map_update(&update);
+                }
+                Either3::Second(Err(_)) => {}
+                Either3::Third(()) => {}
+            }
+        }
+
+        self.pump_inner_and_timers(sockets, udp, clock, rng).await;
+    }
+
+    async fn pump_inner_and_timers<U: UdpTransport, Clk: Clock>(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        udp: &mut U,
+        clock: &Clk,
+        rng: &mut impl Random,
+    ) {
+        let now = clock.now();
+        for _ in 0..8 {
+            self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
+            let mut progressed = false;
+
+            if let Some((peer_idx, pkt)) = self.wg.take_tx() {
+                let mut copy = [0u8; 2048];
+                let len = pkt.len().min(copy.len());
+                copy[..len].copy_from_slice(&pkt[..len]);
+                self.send_to_peer(peer_idx, &copy[..len], udp, now, rng).await;
+                progressed = true;
+            }
+
+            if let Some(peer_idx) = self.wg.take_handshake_needed() {
+                let mut init_buf = [0u8; HANDSHAKE_INIT_SIZE];
+                if let Ok(len) = self.wg.tunnel_mut().initiate_handshake(
+                    peer_idx,
+                    now,
+                    clock.tai64n(),
+                    rng,
+                    &mut init_buf,
+                ) {
+                    self.send_to_peer(peer_idx, &init_buf[..len], udp, now, rng).await;
+                }
+                progressed = true;
+            }
+
+            if !progressed {
+                break;
+            }
+        }
+
+        let mut timer_buf = [0u8; HANDSHAKE_INIT_SIZE];
+        if let Ok(Some((peer_idx, len))) =
+            self.wg.poll_timers(now, clock.tai64n(), rng, &mut timer_buf)
+        {
+            self.send_to_peer(peer_idx, &timer_buf[..len], udp, now, rng).await;
+        }
+    }
+
+    async fn send_to_peer<U: UdpTransport>(
+        &mut self,
+        peer_idx: usize,
+        pkt: &[u8],
+        udp: &mut U,
+        now: wg_proto::Instant,
+        rng: &mut impl Random,
+    ) {
+        let Some(path) = self.router.select_path(&self.peers, peer_idx, now) else {
+            return;
+        };
+        match path {
+            SendPath::Udp(ep) => {
+                let _ = udp.send_to(pkt, ep).await;
+            }
+            SendPath::Derp(dst_key) => {
+                if let Some(derp) = self.derp.as_mut() {
+                    let _ = derp.send_packet::<()>(&dst_key, pkt).await;
+                }
+                // Trigger DISCO hole-punching in parallel to upgrade to direct UDP when allowed.
+                if self.router.should_probe_direct(&self.peers, peer_idx, now) {
+                    let mut cmm_buf = [0u8; 256];
+                    let mut ping_buf = [0u8; 160];
+                    if let Some((key, cmm_len, targets, ping_len)) = self.router.build_direct_probe(
+                        &mut self.peers,
+                        peer_idx,
+                        now,
+                        rng,
+                        &mut cmm_buf,
+                        &mut ping_buf,
+                    ) {
+                        if cmm_len > 0
+                            && let Some(derp) = self.derp.as_mut()
+                        {
+                            let _ = derp.send_packet::<()>(&key, &cmm_buf[..cmm_len]).await;
+                        }
+                        if ping_len > 0 {
+                            for ep in targets {
+                                let _ = udp.send_to(&ping_buf[..ping_len], ep).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_udp_packet<U: UdpTransport, Clk: Clock>(
+        &mut self,
+        len: usize,
+        src: SocketAddr,
+        sockets: &mut SocketSet<'_>,
+        udp: &mut U,
+        clock: &Clk,
+        rng: &mut impl Random,
+    ) {
+        let now = clock.now();
+        let pkt = &self.udp_rx_buf[..len];
+
+        if stun::is_stun_packet(pkt) {
+            if self.router.handle_stun(pkt).is_some() {
+                self.push_endpoint_update().await;
+            }
+            return;
+        }
+
+        if disco::looks_like_disco(pkt) {
+            let mut reply = [0u8; 160];
+            if let Some(rlen) =
+                self.router.handle_udp_disco(&mut self.peers, pkt, src, now, rng, &mut reply)
+            {
+                let _ = udp.send_to(&reply[..rlen], src).await;
+            }
+            return;
+        }
+
+        let mut addr_buf = [0u8; 18];
+        let src_bytes = encode_src_addr(src, &mut addr_buf);
+        let mut reply_buf = [0u8; HANDSHAKE_RESP_SIZE];
+        let res = self.wg.ingest_udp(pkt, src_bytes, now, rng, &mut reply_buf);
+        if let Ok(ing) = res {
+            match ing {
+                IngestResult::SendReply { peer_idx, len: rlen } => {
+                    if let Some(idx) = peer_idx
+                        && self.router.allow_direct
+                        && let Some(p) = self.peers.get_mut(idx)
+                    {
+                        p.note_direct(src, now);
+                    }
+                    let _ = udp.send_to(&reply_buf[..rlen], src).await;
+                }
+                IngestResult::PacketReady { peer_idx } => {
+                    if self.router.allow_direct
+                        && let Some(p) = self.peers.get_mut(peer_idx)
+                    {
+                        p.note_direct(src, now);
+                    }
+                    self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
+                }
+                IngestResult::Keepalive { peer_idx } => {
+                    if self.router.allow_direct
+                        && let Some(p) = self.peers.get_mut(peer_idx)
+                    {
+                        p.note_direct(src, now);
+                    }
+                }
+                IngestResult::Done => {}
+            }
+        }
+    }
+
+    async fn handle_derp_event<U: UdpTransport, Clk: Clock>(
+        &mut self,
+        event: DerpEvent,
+        sockets: &mut SocketSet<'_>,
+        udp: &mut U,
+        clock: &Clk,
+        rng: &mut impl Random,
+    ) {
+        let DerpEvent::Packet { src, len } = event else {
+            return;
+        };
+        let now = clock.now();
+        let pkt = &self.derp_rx_buf[..len];
+
+        if disco::looks_like_disco(pkt) {
+            let mut ping_buf = [0u8; 160];
+            if let Some((targets, plen)) =
+                self.router.handle_derp_disco(&mut self.peers, &src, pkt, rng, &mut ping_buf)
+            {
+                for ep in targets {
+                    let _ = udp.send_to(&ping_buf[..plen], ep).await;
+                }
+            }
+            return;
+        }
+
+        let mut reply_buf = [0u8; HANDSHAKE_RESP_SIZE];
+        let res = self.wg.ingest_udp(pkt, src.as_bytes(), now, rng, &mut reply_buf);
+        if let Ok(ing) = res {
+            match ing {
+                IngestResult::SendReply { peer_idx, len: rlen } => {
+                    if let Some(idx) = peer_idx {
+                        self.send_to_peer(idx, &reply_buf[..rlen], udp, now, rng).await;
+                    } else if let Some(derp) = self.derp.as_mut() {
+                        let _ = derp.send_packet::<()>(&src, &reply_buf[..rlen]).await;
+                    }
+                }
+                IngestResult::PacketReady { .. } => {
+                    self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
+                }
+                IngestResult::Keepalive { .. } | IngestResult::Done => {}
+            }
+        }
+    }
+
+    async fn push_endpoint_update(&mut self) {
+        let mut req_buf = [0u8; 1024];
+        let Ok(req_len) = tailbone_proto::control::encode_map_request(
+            &tailbone_proto::control::MapParams {
+                version: self.capability_version,
+                node_key: self.router.local_node_pub,
+                disco_key: self.router.local_disco_pub,
+                endpoints: &self.router.self_endpoints,
+                stream: false,
+                omit_peers: true,
+                read_only: false,
+                hostname: &self.hostname,
+                os: &self.os,
+                preferred_derp: self.preferred_derp,
+            },
+            &mut req_buf,
+        ) else {
+            return;
+        };
+        let _ = self.control.send_endpoint_update_raw::<()>(&req_buf[..req_len]).await;
+    }
+
+    pub fn peer_has_direct_path(&self, peer_key: &NodePublic, now: wg_proto::Instant) -> bool {
+        self.peers
+            .find_by_node_key(peer_key)
+            .and_then(|idx| self.peers.get(idx))
+            .is_some_and(|p| p.active_direct(now).is_some())
+    }
+}

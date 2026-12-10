@@ -1,0 +1,21 @@
+[package]
+name = "tailbone-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "no_std async Tailscale/Headscale client built on tailbone-proto and wg-proto"
+
+[features]
+default = ["software-crypto"]
+software-crypto = ["tailbone-proto/software-crypto", "wg-proto/software-crypto"]
+alloc = ["tailbone-proto/alloc", "wg-proto/alloc", "managed/alloc"]
+std = ["alloc", "tailbone-proto/std", "wg-proto/std", "managed/std"]
+
+[dependencies]
+tailbone-proto.workspace = true
+wg-proto.workspace = true
+managed.workspace = true
+heapless.workspace = true
+embedded-io-async.workspace = true
+embassy-futures.workspace = true

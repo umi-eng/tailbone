@@ -1,0 +1,35 @@
+[package]
+name = "tailbone-smoltcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "no_std smoltcp integration for tailbone and wg-smoltcp"
+
+[features]
+default = ["software-crypto", "proto-ipv4"]
+software-crypto = ["tailbone-client/software-crypto", "wg-smoltcp/software-crypto"]
+proto-ipv4 = ["smoltcp/proto-ipv4", "wg-smoltcp/proto-ipv4"]
+proto-ipv6 = ["smoltcp/proto-ipv6", "wg-smoltcp/proto-ipv6"]
+alloc = ["tailbone-client/alloc", "wg-smoltcp/alloc", "smoltcp/alloc"]
+std = ["alloc", "tailbone-client/std", "wg-smoltcp/std", "smoltcp/std", "dep:embassy-time", "embassy-time?/std", "embassy-time?/generic-queue-8"]
+tls = ["std", "dep:rustls", "dep:webpki-roots"]
+
+[dependencies]
+tailbone-proto.workspace = true
+tailbone-client.workspace = true
+wg-proto.workspace = true
+wg-smoltcp.workspace = true
+smoltcp = { workspace = true, features = ["medium-ip", "socket-udp", "socket-tcp", "auto-icmp-echo-reply"] }
+managed.workspace = true
+heapless.workspace = true
+embedded-io-async.workspace = true
+embassy-futures.workspace = true
+embassy-time = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true, features = ["ring", "std", "tls12"] }
+webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
+embassy-time = { workspace = true, features = ["std", "generic-queue-8"] }
+smoltcp = { workspace = true, features = ["std", "medium-ip", "proto-ipv4", "socket-udp", "socket-tcp", "socket-icmp", "auto-icmp-echo-reply"] }
