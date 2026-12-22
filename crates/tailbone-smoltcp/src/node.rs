@@ -328,14 +328,14 @@ impl<
         self.iface.update_ip_addrs(|addrs| {
             addrs.clear();
             for cidr in &self.self_node.addresses {
-                match cidr.addr {
+                match cidr.addr() {
                     #[cfg(feature = "proto-ipv4")]
                     IpAddr::V4(v4) => {
                         let smol_ip = Ipv4Address::from_octets(v4.octets());
                         if first_v4.is_none() {
                             first_v4 = Some(smol_ip);
                         }
-                        let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(smol_ip, cidr.prefix_len)));
+                        let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(smol_ip, cidr.prefix_len())));
                     }
                     #[cfg(feature = "proto-ipv6")]
                     IpAddr::V6(v6) => {
@@ -343,7 +343,7 @@ impl<
                         if first_v6.is_none() {
                             first_v6 = Some(smol_ip);
                         }
-                        let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(smol_ip, cidr.prefix_len)));
+                        let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(smol_ip, cidr.prefix_len())));
                     }
                     #[allow(unreachable_patterns)]
                     _ => {}

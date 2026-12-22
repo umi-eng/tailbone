@@ -28,7 +28,7 @@ pub struct SelfNode<const MAX_ADDRS: usize = 4> {
 
 impl<const MAX_ADDRS: usize> SelfNode<MAX_ADDRS> {
     pub fn ipv4(&self) -> Option<Ipv4Addr> {
-        self.addresses.iter().find_map(|a| match a.addr {
+        self.addresses.iter().find_map(|a| match a.addr() {
             IpAddr::V4(v4) => Some(v4),
             IpAddr::V6(_) => None,
         })

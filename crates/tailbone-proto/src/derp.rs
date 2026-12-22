@@ -157,11 +157,12 @@ mod tests {
 
     struct DummyRng(u8);
     impl Random for DummyRng {
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), wg_proto::RandomError> {
             for b in dest {
                 *b = self.0;
                 self.0 = self.0.wrapping_add(3);
             }
+            Ok(())
         }
     }
 
