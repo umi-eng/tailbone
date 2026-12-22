@@ -83,12 +83,13 @@ impl SymState {
         key: &[u8; 32],
         plaintext: &[u8],
         out: &mut [u8],
-    ) {
+    ) -> Result<(), NoiseError> {
         let pt_len = plaintext.len();
         out[..pt_len].copy_from_slice(plaintext);
-        let tag = crypto.aead_encrypt_in_place(key, &[0u8; 12], &self.h, &mut out[..pt_len]);
+        let tag = crypto.aead_encrypt_in_place(key, &[0u8; 12], &self.h, &mut out[..pt_len])?;
         out[pt_len..pt_len + 16].copy_from_slice(&tag);
         self.mix_hash(crypto, &out[..pt_len + 16]);
+        Ok(())
     }
 
     fn decrypt_and_hash<C: Crypto>(
@@ -146,11 +147,11 @@ impl HandshakeClient {
 
         let mut k = state.mix_dh(crypto, eph_priv.as_bytes(), server_pub.as_bytes())?;
         let machine_pub = machine_priv.public(crypto);
-        state.encrypt_and_hash(crypto, &k, machine_pub.as_bytes(), &mut init[37..85]);
+        state.encrypt_and_hash(crypto, &k, machine_pub.as_bytes(), &mut init[37..85])?;
         k.zeroize();
 
         let mut k = state.mix_dh(crypto, machine_priv.as_bytes(), server_pub.as_bytes())?;
-        state.encrypt_and_hash(crypto, &k, &[], &mut init[85..101]);
+        state.encrypt_and_hash(crypto, &k, &[], &mut init[85..101])?;
         k.zeroize();
 
         Ok((Self { state, machine_priv, eph_priv, server_pub, protocol_version }, init))
@@ -254,7 +255,7 @@ impl NoiseSession {
             &nonce,
             &[],
             &mut out[HEADER_LEN..HEADER_LEN + plaintext.len()],
-        );
+        )?;
         out[HEADER_LEN + plaintext.len()..total].copy_from_slice(&tag);
         Ok(total)
     }
@@ -352,11 +353,12 @@ mod tests {
 
     struct DummyRng(u64);
     impl Random for DummyRng {
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), wg_proto::RandomError> {
             for b in dest {
                 self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
                 *b = (self.0 >> 32) as u8;
             }
+            Ok(())
         }
     }
 
@@ -398,7 +400,7 @@ mod tests {
 
         let _ = state.mix_dh(crypto, srv_eph.as_bytes(), &cli_eph)?;
         let k = state.mix_dh(crypto, srv_eph.as_bytes(), &cli_static)?;
-        state.encrypt_and_hash(crypto, &k, &[], &mut resp[35..51]);
+        state.encrypt_and_hash(crypto, &k, &[], &mut resp[35..51])?;
 
         let (c1, c2) = state.split(crypto);
         Ok((

@@ -17,8 +17,8 @@ tailbone-proto = { path = "crates/tailbone-proto", default-features = false }
 tailbone-client = { path = "crates/tailbone-client", default-features = false }
 tailbone-smoltcp = { path = "crates/tailbone-smoltcp", default-features = false }
 
-wg-proto = { git = "https://github.com/umi-eng/wg-rs.git", default-features = false }
-wg-smoltcp = { git = "https://github.com/umi-eng/wg-rs.git", default-features = false }
+wg-proto = { version = "0.1", default-features = false }
+wg-smoltcp = { version = "0.1", default-features = false }
 
 smoltcp = { version = "0.13", default-features = false }
 managed = { version = "0.8", default-features = false }
