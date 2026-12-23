@@ -52,7 +52,6 @@ use esp_radio::wifi::ControllerConfig;
 use esp_radio::wifi::Interface as WifiInterface;
 use esp_radio::wifi::WifiController;
 use esp_radio::wifi::sta::StationConfig;
-use log::debug;
 use log::error;
 use log::info;
 use log::warn;
@@ -503,35 +502,15 @@ impl embedded_io_async::Write for EmbassyStream {
     }
 }
 
-fn tcp_state_name(state: smol_tcp::State) -> &'static str {
-    match state {
-        smol_tcp::State::Closed => "closed",
-        smol_tcp::State::Listen => "listen",
-        smol_tcp::State::SynReceived => "syn-received",
-        smol_tcp::State::SynSent => "syn-sent",
-        smol_tcp::State::Established => "established",
-        smol_tcp::State::FinWait1 => "fin-wait-1",
-        smol_tcp::State::FinWait2 => "fin-wait-2",
-        smol_tcp::State::CloseWait => "close-wait",
-        smol_tcp::State::Closing => "closing",
-        smol_tcp::State::LastAck => "last-ack",
-        smol_tcp::State::TimeWait => "time-wait",
-    }
-}
-
 #[embassy_executor::task]
 async fn wifi_connection(mut controller: WifiController<'static>) {
     loop {
-        info!("Connecting to Wi-Fi...");
-        match controller.connect_async().await {
-            Ok(info) => {
-                info!("Wi-Fi connected: {:?}", info);
-                let info = controller.wait_for_disconnect_async().await.ok();
-                warn!("Wi-Fi disconnected: {:?}", info);
-            }
-            Err(e) => {
-                warn!("Failed to connect to Wi-Fi: {:?}", e);
-            }
+        if let Err(e) = controller.connect_async().await {
+            warn!("Wi-Fi connect failed: {e:?}");
+        } else {
+            info!("Wi-Fi connected");
+            let _ = controller.wait_for_disconnect_async().await;
+            warn!("Wi-Fi disconnected");
         }
         Timer::after(EmbassyDuration::from_secs(2)).await;
     }
@@ -547,7 +526,6 @@ async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    info!("esp32c3-embassy tailbone starting");
 
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 32 * 1024);
@@ -569,7 +547,6 @@ async fn main(spawner: Spawner) -> ! {
         StationConfig::default().with_ssid(ssid).with_password(password.into()),
     );
 
-    info!("Starting Wi-Fi for SSID: {}", ssid);
     let radio_config = ControllerConfig::default()
         .with_initial_config(station_config)
         // Leave room in the heap for the boxed Tailscale node and TLS buffers.
@@ -592,7 +569,6 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(wifi_connection(controller).unwrap());
     spawner.spawn(net_task(runner).unwrap());
 
-    info!("Waiting for DHCP...");
     stack.wait_config_up().await;
     let Some(net_cfg) = stack.config_v4() else {
         error!("No IPv4 configuration after DHCP");
@@ -620,7 +596,6 @@ async fn main(spawner: Spawner) -> ! {
         socket: outer_udp,
         local: SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT),
     };
-    info!("Tailscale outer UDP listening on :{}", OUTER_UDP_PORT);
 
     // TCP socket and TLS record buffers for the control connection.
     static TCP_RX: StaticCell<[u8; TCP_BUF_SIZE]> = StaticCell::new();
@@ -715,19 +690,11 @@ async fn main(spawner: Spawner) -> ! {
     };
 
     info!(
-        "Connected as {}: ip={:?}, derp={:?}, peers={}",
+        "Connected as {}: ip={:?}, peers={}",
         hostname,
         node.self_node.ipv4(),
-        node.derp.as_ref().map(|d| d.region_id()),
         node.peers.iter().count()
     );
-    info!("self endpoints: {:?}", node.router.self_endpoints);
-    for (idx, peer) in node.peers.iter() {
-        info!(
-            "peer[{}] id={} endpoints={:?} best_direct={:?} home_derp={}",
-            idx, peer.id, peer.endpoints, peer.best_direct, peer.home_derp
-        );
-    }
 
     // Inner smoltcp sockets: UDP echo on :7777 and HTTP on :80.
     let mut rx_meta = [PacketMetadata::EMPTY; 2];
@@ -755,57 +722,28 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut echo_scratch = [0u8; 512];
     let mut http_req_buf = [0u8; 256];
-    let mut last_tcp_state = "closed";
-    let mut last_status = EmbassyInstant::now();
 
     loop {
-        if last_status.elapsed() >= EmbassyDuration::from_secs(5) {
-            last_status = EmbassyInstant::now();
-            debug!(
-                "status: peers={} self_endpoints={:?}",
-                node.peers.iter().count(),
-                node.router.self_endpoints
-            );
-            for (idx, peer) in node.peers.iter() {
-                debug!(
-                    "peer[{}] id={} best_direct={:?} endpoints={:?} disco_key={} disco_shared={}",
-                    idx,
-                    peer.id,
-                    peer.best_direct,
-                    peer.endpoints,
-                    peer.disco_key.is_some(),
-                    peer.disco_shared.is_some()
-                );
-            }
-        }
-
         // UDP echo server on the Tailscale IP :7777.
         {
             let sock = sockets.get_mut::<smol_udp::Socket>(udp_handle);
             if let Ok((data, meta)) = sock.recv() {
                 let len = data.len().min(echo_scratch.len());
                 echo_scratch[..len].copy_from_slice(&data[..len]);
-                let queued = sock.send_slice(&echo_scratch[..len], meta.endpoint).is_ok();
-                info!("UDP echo {} bytes from {} queued={}", len, meta.endpoint.port, queued);
+                let _ = sock.send_slice(&echo_scratch[..len], meta.endpoint);
             }
         }
 
         // Minimal HTTP server on the Tailscale IP :80.
         {
             let sock = sockets.get_mut::<smol_tcp::Socket>(tcp_handle);
-            let state = tcp_state_name(sock.state());
-            if state != last_tcp_state {
-                last_tcp_state = state;
-                info!("TCP {}", state);
-            }
             if sock.can_recv() {
                 if let Ok(n) = sock.recv_slice(&mut http_req_buf)
                     && n > 0
                 {
                     let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nhello from esp32-c3 tailscale!\n";
-                    let queued = sock.send_slice(resp).is_ok();
+                    let _ = sock.send_slice(resp);
                     sock.close();
-                    info!("HTTP {}B request, response queued={}", n, queued);
                 }
             } else if matches!(sock.state(), smol_tcp::State::Closed | smol_tcp::State::TimeWait) {
                 let _ = sock.listen(80);
