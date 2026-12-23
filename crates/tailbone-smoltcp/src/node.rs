@@ -58,6 +58,9 @@ use wg_smoltcp::IngestResult;
 use wg_smoltcp::WgDevice;
 use wg_smoltcp::to_smoltcp_instant;
 
+/// Outer UDP/DERP receive buffers. Above the 1488 B max WireGuard packet.
+const RX_BUF_SIZE: usize = 1536;
+
 fn apply_self_addresses(iface: &mut Interface, self_node: &SelfNode) {
     let mut first_v4 = None;
     #[cfg(feature = "proto-ipv6")]
@@ -365,8 +368,8 @@ pub struct TailboneNode<
     node_priv: NodePrivate,
     disco_priv: DiscoPrivate,
     map_parser: MapStreamParser<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
-    udp_rx_buf: [u8; 2048],
-    derp_rx_buf: [u8; 2048],
+    udp_rx_buf: [u8; RX_BUF_SIZE],
+    derp_rx_buf: [u8; RX_BUF_SIZE],
     preferred_derp: u16,
     derp_tls_override: Option<bool>,
     control_host: heapless::String<64>,
@@ -517,8 +520,8 @@ impl<
             node_priv: cfg.node_key.clone(),
             disco_priv: cfg.disco_key.clone(),
             map_parser: MapStreamParser::new(),
-            udp_rx_buf: [0u8; 2048],
-            derp_rx_buf: [0u8; 2048],
+            udp_rx_buf: [0u8; RX_BUF_SIZE],
+            derp_rx_buf: [0u8; RX_BUF_SIZE],
             preferred_derp: 0,
             derp_tls_override: cfg.derp_tls_override,
             control_host,

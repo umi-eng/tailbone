@@ -98,7 +98,9 @@ const MAX_REGIONS: usize = 4;
 const MTU: usize = 1420;
 const BUF_SIZE: usize = 1488;
 const REPLAY_WORDS: usize = 4;
-const TCP_BUF_SIZE: usize = 2048;
+// Above the 1460 B TCP MSS and the 1488 B max WireGuard packet.
+const TCP_BUF_SIZE: usize = 1536;
+const UDP_BUF_SIZE: usize = 1536;
 const TAILSCALE_CONTROL_KEY: &str =
     "mkey:7d2792f9c98d753d2042471536801949104c247f95eac770f8fb321595e2173b";
 const HTTP_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nhello from esp32-c3 tailscale!\n";
@@ -190,15 +192,15 @@ async fn main(spawner: Spawner) -> ! {
 
     // Outer UDP socket for Tailscale/WireGuard traffic.
     static UDP_RX_META: StaticCell<[NetMeta; 4]> = StaticCell::new();
-    static UDP_RX_BUF: StaticCell<[u8; 2048]> = StaticCell::new();
+    static UDP_RX_BUF: StaticCell<[u8; UDP_BUF_SIZE]> = StaticCell::new();
     static UDP_TX_META: StaticCell<[NetMeta; 4]> = StaticCell::new();
-    static UDP_TX_BUF: StaticCell<[u8; 2048]> = StaticCell::new();
+    static UDP_TX_BUF: StaticCell<[u8; UDP_BUF_SIZE]> = StaticCell::new();
     let mut outer_udp = UdpSocket::new(
         stack,
         UDP_RX_META.init([NetMeta::EMPTY; 4]),
-        UDP_RX_BUF.init([0u8; 2048]),
+        UDP_RX_BUF.init([0u8; UDP_BUF_SIZE]),
         UDP_TX_META.init([NetMeta::EMPTY; 4]),
-        UDP_TX_BUF.init([0u8; 2048]),
+        UDP_TX_BUF.init([0u8; UDP_BUF_SIZE]),
     );
     outer_udp.bind(OUTER_UDP_PORT).expect("bind outer UDP");
     let mut udp = EmbassyUdp::new(outer_udp, SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT));

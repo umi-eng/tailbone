@@ -5,6 +5,7 @@ use crate::platform::EspRng;
 use embedded_tls::Aes128GcmSha256;
 use embedded_tls::Certificate;
 use embedded_tls::CryptoProvider;
+use embedded_tls::MaxFragmentLength;
 use embedded_tls::NoClock;
 use embedded_tls::TlsConfig;
 use embedded_tls::TlsConnection;
@@ -12,9 +13,15 @@ use embedded_tls::TlsContext;
 use embedded_tls::TlsError;
 use embedded_tls::TlsVerifier;
 use embedded_tls::pki::CertVerifier;
+use log::info;
 
-pub(crate) const TLS_READ_BUF_SIZE: usize = 8 * 1024;
-pub(crate) const TLS_WRITE_BUF_SIZE: usize = 2 * 1024;
+/// Largest TLS record content length observed from the control server is 4367 B
+/// (the handshake certificate record is ~3.5 KiB); 5 KiB leaves ~750 B of
+/// headroom. The example logs any new record-size maximum.
+pub(crate) const TLS_READ_BUF_SIZE: usize = 5 * 1024;
+/// Fits the ~207 B ClientHello and a full 1043 B Noise frame (1024 B payload +
+/// 3 B header + 16 B tag) plus `TLS_RECORD_OVERHEAD` (128 B) in one record.
+pub(crate) const TLS_WRITE_BUF_SIZE: usize = 1280;
 const TLS_CERT_SIZE: usize = 6144;
 const CA_CERT: &[u8] = include_bytes!("isrg-root-x1.der");
 
@@ -80,6 +87,8 @@ struct PrefetchTcpStream {
     content_delivered: usize,
     /// Set when a read future is cancelled; the next read replays the header.
     replay: Cell<bool>,
+    /// Largest TLS record content length observed on this connection.
+    max_record_len: usize,
 }
 
 impl PrefetchTcpStream {
@@ -92,6 +101,7 @@ impl PrefetchTcpStream {
             content_len: 0,
             content_delivered: 0,
             replay: Cell::new(false),
+            max_record_len: 0,
         }
     }
 }
@@ -113,6 +123,7 @@ impl embedded_io_async::Read for PrefetchTcpStream {
             content_len,
             content_delivered,
             replay,
+            max_record_len,
         } = self;
 
         // A fully delivered record means the next read starts a new record.
@@ -138,6 +149,10 @@ impl embedded_io_async::Read for PrefetchTcpStream {
                     *header_len += n;
                 }
                 *content_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                if *content_len > *max_record_len {
+                    *max_record_len = *content_len;
+                    info!("TLS record: type={} content_len={} (new max)", header[0], *content_len);
+                }
                 let n = (5 - *header_pos).min(buf.len());
                 buf[..n].copy_from_slice(&header[*header_pos..*header_pos + n]);
                 *header_pos += n;
@@ -185,7 +200,15 @@ impl TlsStream {
     }
 
     pub(crate) async fn open(&mut self, host: &str) -> Result<(), TlsError> {
-        let config = TlsConfig::new().with_server_name(host);
+        // Request 4 KiB max fragment length (RFC 6066). The Tailscale control
+        // server currently ignores this extension, so it does not yet let us
+        // shrink `TLS_READ`; it is kept so a server that honors it will cap
+        // records at 4 KiB. Note that `embedded-tls` cannot reassemble
+        // handshake messages split across records, so the 3.5 KiB certificate
+        // chain requires at least `Bits12`.
+        let config = TlsConfig::new()
+            .with_server_name(host)
+            .with_max_fragment_length(MaxFragmentLength::Bits12);
         self.tls.open(TlsContext::new(&config, TlsProvider::new())).await
     }
 }

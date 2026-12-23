@@ -76,9 +76,11 @@ RX from <esp_tailscale_ip>:7777: "ping from tailbone"
 - The example embeds ISRG Root X1 (`src/isrg-root-x1.der`) and the Tailscale
   control plane public key (`TAILSCALE_CONTROL_KEY`). Update them if Tailscale
   or Let's Encrypt rotates them.
-- `TLS_READ_BUF_SIZE` (8 KiB) must fit the largest TLS record from the control
-  server; `MAP_BUF_SIZE` (32 KiB) must fit the netmap JSON. Increase either if
-  you have many peers.
+- `TLS_READ_BUF_SIZE` (5 KiB) must fit the largest TLS record from the control
+  server; the observed maximum is 4,367 bytes. The control server ignores
+  RFC 6066 `max_fragment_length`, so the example logs each new record-size
+  maximum (`TLS record: type=... content_len=...`) to help right-size this
+  buffer. Increase it if you have many peers.
 - `Clock::tai64n()` derives TAI64N timestamps from uptime plus a fixed base.
   WireGuard peers reject non-increasing timestamps, so after a reboot the
   handshake may be rejected until uptime passes the previous boot's uptime.
