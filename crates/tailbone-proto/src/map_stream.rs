@@ -7,6 +7,7 @@
 
 use crate::control::parse_cidr;
 use crate::control::parse_legacy_derp_region;
+use crate::endpoint::Endpoint;
 use crate::json::JsonError;
 use crate::key::DiscoPublic;
 use crate::key::NodePublic;
@@ -815,14 +816,14 @@ impl<const MAX_PEERS: usize, const MAX_IPS: usize, const MAX_EPS: usize, const M
             }
             Target::PeerEndpoint => {
                 if let Ok(ep) = s.parse::<SocketAddr>() {
-                    let _ = self.peer.endpoints.push(ep);
+                    let _ = self.peer.endpoints.push(Endpoint::from(ep));
                 }
             }
             Target::PatchEndpoint => {
                 if let Ok(ep) = s.parse::<SocketAddr>()
                     && let Some(eps) = self.patch.endpoints.as_mut()
                 {
-                    let _ = eps.push(ep);
+                    let _ = eps.push(Endpoint::from(ep));
                 }
             }
             Target::DerpHostName => {

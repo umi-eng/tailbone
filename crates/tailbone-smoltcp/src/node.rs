@@ -32,6 +32,7 @@ use tailbone_client::router::encode_src_addr;
 use tailbone_proto::Clock;
 use tailbone_proto::DerpMap;
 use tailbone_proto::DiscoPrivate;
+use tailbone_proto::Endpoint;
 use tailbone_proto::MapSink;
 use tailbone_proto::MapStreamParser;
 use tailbone_proto::MapUpdate;
@@ -920,6 +921,7 @@ impl<
                 }
                 if ping_len > 0 {
                     for ep in targets {
+                        let ep = ep.to_socket_addr();
                         let res = udp.send_to(&ping_buf[..ping_len], ep).await;
                         debug!("DISCO ping peer={} to {} -> {:?}", peer_idx, ep, res);
                         if res.is_err() {
@@ -935,11 +937,12 @@ impl<
         let Some(peer) = self.peers.get_mut(peer_idx) else {
             return;
         };
+        let ep = Endpoint::from(ep);
         let mut i = 0;
         while i < peer.endpoints.len() {
             if peer.endpoints[i] == ep {
                 peer.endpoints.remove(i);
-                debug!("removed unreachable endpoint {} from peer={}", ep, peer_idx);
+                debug!("removed unreachable endpoint {:?} from peer={}", ep, peer_idx);
             } else {
                 i += 1;
             }
@@ -1048,7 +1051,7 @@ impl<
                 self.router.handle_derp_disco(&mut self.peers, &src, pkt, rng, &mut ping_buf)
             {
                 for ep in targets {
-                    let _ = udp.send_to(&ping_buf[..plen], ep).await;
+                    let _ = udp.send_to(&ping_buf[..plen], ep.to_socket_addr()).await;
                 }
             }
             return;

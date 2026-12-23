@@ -1,3 +1,4 @@
+use crate::endpoint::Endpoint;
 use crate::key::DiscoPrivate;
 use crate::key::DiscoPublic;
 use crate::key::NodePrivate;
@@ -41,7 +42,7 @@ pub struct PeerInfo<const MAX_IPS: usize = 8, const MAX_EPS: usize = 8> {
     pub key: NodePublic,
     pub disco_key: Option<DiscoPublic>,
     pub allowed_ips: Vec<AllowedIp, MAX_IPS>,
-    pub endpoints: Vec<SocketAddr, MAX_EPS>,
+    pub endpoints: Vec<Endpoint, MAX_EPS>,
     pub home_derp: u16,
 }
 
@@ -62,7 +63,7 @@ impl<const MAX_IPS: usize, const MAX_EPS: usize> Default for PeerInfo<MAX_IPS, M
 pub struct PeerPatch<const MAX_EPS: usize = 8> {
     pub node_id: u64,
     pub derp_region: Option<u16>,
-    pub endpoints: Option<Vec<SocketAddr, MAX_EPS>>,
+    pub endpoints: Option<Vec<Endpoint, MAX_EPS>>,
     pub disco_key: Option<DiscoPublic>,
 }
 
@@ -155,8 +156,8 @@ pub struct PeerEntry<const MAX_EPS: usize = 8> {
     pub disco_key: Option<DiscoPublic>,
     pub disco_shared: Option<SharedKey>,
     pub home_derp: u16,
-    pub endpoints: Vec<SocketAddr, MAX_EPS>,
-    pub best_direct: Option<SocketAddr>,
+    pub endpoints: Vec<Endpoint, MAX_EPS>,
+    pub best_direct: Option<Endpoint>,
     pub direct_last_seen: Option<Instant>,
     pub last_disco_probe: Option<Instant>,
 }
@@ -168,17 +169,18 @@ impl<const MAX_EPS: usize> PeerEntry<MAX_EPS> {
         let ep = self.best_direct?;
         let seen = self.direct_last_seen?;
         if now.saturating_duration_since(seen).as_millis() <= DIRECT_STALE_MS {
-            Some(ep)
+            Some(ep.to_socket_addr())
         } else {
             None
         }
     }
 
     pub fn note_direct(&mut self, addr: SocketAddr, now: Instant) {
-        self.best_direct = Some(addr);
+        let ep = Endpoint::from(addr);
+        self.best_direct = Some(ep);
         self.direct_last_seen = Some(now);
-        if !self.endpoints.contains(&addr) {
-            let _ = self.endpoints.push(addr);
+        if !self.endpoints.contains(&ep) {
+            let _ = self.endpoints.push(ep);
         }
     }
 }

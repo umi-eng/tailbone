@@ -1,6 +1,7 @@
 use core::net::SocketAddr;
 use heapless::Vec;
 use tailbone_proto::DiscoPublic;
+use tailbone_proto::Endpoint;
 use tailbone_proto::NodePublic;
 use tailbone_proto::PeerTable;
 use tailbone_proto::disco;
@@ -102,7 +103,7 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
         if self.allow_direct
             && let Some(&ep) = peer.endpoints.first()
         {
-            return Some(SendPath::Udp(ep));
+            return Some(SendPath::Udp(ep.to_socket_addr()));
         }
         None
     }
@@ -140,7 +141,7 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
         rng: &mut impl Random,
         cmm_out: &mut [u8],
         ping_out: &mut [u8],
-    ) -> Option<(NodePublic, usize, Vec<SocketAddr, MAX_EPS>, usize)> {
+    ) -> Option<(NodePublic, usize, Vec<Endpoint, MAX_EPS>, usize)> {
         let peer = peers.get_mut(peer_idx)?;
         let shared = peer.disco_shared.as_ref()?;
         peer.last_disco_probe = Some(now);
@@ -195,6 +196,7 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
             }
             disco::Message::CallMeMaybe { endpoints } => {
                 for ep in endpoints {
+                    let ep = Endpoint::from(ep);
                     if !peer.endpoints.contains(&ep) {
                         let _ = peer.endpoints.push(ep);
                     }
@@ -213,7 +215,7 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
         pkt: &[u8],
         rng: &mut impl Random,
         ping_out: &mut [u8],
-    ) -> Option<(Vec<SocketAddr, MAX_EPS>, usize)> {
+    ) -> Option<(Vec<Endpoint, MAX_EPS>, usize)> {
         if !self.allow_direct {
             return None;
         }
@@ -226,6 +228,7 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
             disco::Message::CallMeMaybe { endpoints } => {
                 let mut targets = Vec::new();
                 for ep in endpoints {
+                    let ep = Endpoint::from(ep);
                     if !peer.endpoints.contains(&ep) {
                         let _ = peer.endpoints.push(ep);
                     }
