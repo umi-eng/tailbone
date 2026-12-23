@@ -36,6 +36,7 @@ smoltcp = { workspace = true, features = [
 ] }
 managed.workspace = true
 heapless.workspace = true
+log = "0.4"
 embedded-io-async.workspace = true
 embassy-futures.workspace = true
 embassy-time = { workspace = true, optional = true }

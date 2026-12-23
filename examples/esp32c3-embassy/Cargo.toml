@@ -1,0 +1,55 @@
+[package]
+name = "esp32c3-embassy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+tailbone-proto = { path = "../../crates/tailbone-proto", default-features = false, features = [
+  "software-crypto",
+] }
+tailbone-client = { path = "../../crates/tailbone-client", default-features = false, features = [
+  "software-crypto",
+] }
+tailbone-smoltcp = { path = "../../crates/tailbone-smoltcp", default-features = false, features = [
+  "software-crypto",
+  "proto-ipv4",
+  "alloc",
+] }
+wg-proto = { version = "0.1", default-features = false, features = ["software-crypto"] }
+smoltcp = { version = "0.13", default-features = false, features = [
+  "medium-ip",
+  "proto-ipv4",
+  "socket-udp",
+  "socket-tcp",
+  "auto-icmp-echo-reply",
+] }
+embedded-io-async = { version = "0.7", default-features = false }
+embedded-tls = { version = "0.19", default-features = false, features = ["rustpki", "p384", "rsa"] }
+rand_core = { version = "0.6", default-features = false }
+# `rsa` (pulled in by embedded-tls's `rustpki` verifier) uses `spin`, which
+# needs portable-atomic on targets without atomic CAS.
+spin = { version = "0.9", default-features = false, features = ["portable_atomic"] }
+portable-atomic = { version = "1", default-features = false, features = [
+  "unsafe-assume-single-core",
+] }
+
+embassy-executor = "0.10"
+embassy-time = "0.5"
+embassy-net = { version = "0.9", features = ["udp", "tcp", "dhcpv4", "dns", "medium-ethernet"] }
+esp-hal = { version = "1.1.2", features = ["esp32c3", "log-04", "unstable"] }
+esp-radio = { version = "0.18.0", features = ["esp32c3", "log-04", "wifi", "unstable"] }
+esp-rtos = { version = "0.3.0", features = ["esp32c3", "esp-radio", "embassy", "log-04"] }
+esp-alloc = { version = "0.10.0", features = ["esp32c3"] }
+esp-backtrace = { version = "0.19.0", features = ["esp32c3", "panic-handler", "println"] }
+esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c3"] }
+esp-println = { version = "0.17.0", features = ["esp32c3", "log-04"] }
+
+log = "0.4"
+static_cell = "2"
+
+[profile.release]
+debug = 2
+lto = true
+opt-level = "s"

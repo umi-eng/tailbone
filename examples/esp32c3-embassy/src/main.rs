@@ -1,0 +1,314 @@
+//! ESP32-C3 Tailscale node over Wi-Fi using Embassy + smoltcp.
+//!
+//! `embassy-net` provides the outer Wi-Fi UDP/TCP sockets and `tailbone-smoltcp`
+//! runs the Tailscale control/DERP/WireGuard stack plus the inner smoltcp
+//! interface. The example exposes ICMP echo reply, HTTP on TCP :80, and UDP
+//! echo on :7777.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod net;
+mod platform;
+mod tls;
+
+use alloc::vec::Vec;
+use core::net::IpAddr;
+use core::net::Ipv4Addr;
+use core::net::SocketAddr;
+use embassy_executor::Spawner;
+use embassy_net::Config as NetConfig;
+use embassy_net::Runner;
+use embassy_net::StackResources;
+use embassy_net::udp::PacketMetadata as NetMeta;
+use embassy_net::udp::UdpSocket;
+use embassy_time::Duration as EmbassyDuration;
+use embassy_time::Timer;
+use esp_alloc as _;
+use esp_backtrace as _;
+use esp_hal::clock::CpuClock;
+use esp_hal::interrupt::software::SoftwareInterruptControl;
+use esp_hal::ram;
+use esp_hal::timer::timg::TimerGroup;
+use esp_println as _;
+use esp_radio::wifi::Config as WifiConfig;
+use esp_radio::wifi::ControllerConfig;
+use esp_radio::wifi::Interface as WifiInterface;
+use esp_radio::wifi::WifiController;
+use esp_radio::wifi::sta::StationConfig;
+use log::info;
+use log::warn;
+use rand_core::RngCore;
+use smoltcp::iface::SocketSet;
+use smoltcp::socket::tcp as smol_tcp;
+use smoltcp::socket::tcp::SocketBuffer as TcpBuffer;
+use smoltcp::socket::udp as smol_udp;
+use smoltcp::socket::udp::PacketBuffer;
+use smoltcp::socket::udp::PacketMetadata;
+use static_cell::StaticCell;
+use tailbone_client::Auth;
+use tailbone_client::ClientConfig;
+use tailbone_proto::DiscoPrivate;
+use tailbone_proto::MachinePrivate;
+use tailbone_proto::MachinePublic;
+use tailbone_proto::NodePrivate;
+use tailbone_proto::PeerTable;
+use tailbone_smoltcp::TailboneNode;
+use wg_proto::AllowedIp;
+use wg_proto::Duration as WgDuration;
+use wg_proto::ManagedSlice;
+use wg_proto::Peer;
+use wg_proto::SoftwareCrypto;
+use wg_proto::Tunnel;
+
+use crate::net::EmbassyStream;
+use crate::net::EmbassyTcpConnector;
+use crate::net::EmbassyUdp;
+use crate::net::OUTER_UDP_PORT;
+use crate::platform::EmbassyClock;
+use crate::platform::EspRng;
+use crate::tls::TLS_READ_BUF_SIZE;
+use crate::tls::TLS_WRITE_BUF_SIZE;
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+const MAX_PEERS: usize = 8;
+const MAX_IPS: usize = 4;
+const MAX_EPS: usize = 4;
+const MAX_REGIONS: usize = 4;
+const MTU: usize = 1420;
+const BUF_SIZE: usize = 1488;
+const REPLAY_WORDS: usize = 4;
+const MAP_BUF_SIZE: usize = 32 * 1024;
+const TCP_BUF_SIZE: usize = 2048;
+const TAILSCALE_CONTROL_KEY: &str =
+    "mkey:7d2792f9c98d753d2042471536801949104c247f95eac770f8fb321595e2173b";
+const HTTP_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nhello from esp32-c3 tailscale!\n";
+
+type Node = TailboneNode<
+    'static,
+    EmbassyStream,
+    SoftwareCrypto,
+    MAX_PEERS,
+    MAX_IPS,
+    MAX_EPS,
+    MAX_REGIONS,
+    MTU,
+    BUF_SIZE,
+    REPLAY_WORDS,
+>;
+
+#[embassy_executor::task]
+async fn wifi_connection(mut controller: WifiController<'static>) {
+    loop {
+        if let Err(e) = controller.connect_async().await {
+            warn!("Wi-Fi connect failed: {e:?}");
+        } else {
+            info!("Wi-Fi connected");
+            let _ = controller.wait_for_disconnect_async().await;
+            warn!("Wi-Fi disconnected");
+        }
+        Timer::after(EmbassyDuration::from_secs(2)).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn net_task(mut runner: Runner<'static, WifiInterface<'static>>) -> ! {
+    runner.run().await
+}
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    esp_println::logger::init_logger_from_env();
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+    let peripherals = esp_hal::init(config);
+
+    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 32 * 1024);
+
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
+
+    let mut rng = EspRng::new();
+
+    let ssid = option_env!("WIFI_SSID").expect("WIFI_SSID must be set at build time");
+    let password = option_env!("WIFI_PASSWORD").unwrap_or("");
+    let station_config = WifiConfig::Station(
+        StationConfig::default().with_ssid(ssid).with_password(password.into()),
+    );
+
+    let radio_config = ControllerConfig::default()
+        .with_initial_config(station_config)
+        // Leave room in the heap for the boxed Tailscale node and TLS buffers.
+        .with_static_rx_buf_num(6)
+        .with_dynamic_rx_buf_num(8)
+        .with_dynamic_tx_buf_num(8);
+    let (controller, interfaces) =
+        esp_radio::wifi::new(peripherals.WIFI, radio_config).expect("Wi-Fi init failed");
+    let wifi_interface = interfaces.station;
+
+    let seed = rng.next_u64();
+
+    static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+    let (stack, runner) = embassy_net::new(
+        wifi_interface,
+        NetConfig::dhcpv4(Default::default()),
+        RESOURCES.init(StackResources::new()),
+        seed,
+    );
+    spawner.spawn(wifi_connection(controller).unwrap());
+    spawner.spawn(net_task(runner).unwrap());
+
+    stack.wait_config_up().await;
+    let net_cfg = stack.config_v4().expect("no IPv4 configuration after DHCP");
+    let local_ip = net_cfg.address.address();
+    info!("Wi-Fi IPv4: {}", local_ip);
+
+    // Outer UDP socket for Tailscale/WireGuard traffic.
+    static UDP_RX_META: StaticCell<[NetMeta; 4]> = StaticCell::new();
+    static UDP_RX_BUF: StaticCell<[u8; 2048]> = StaticCell::new();
+    static UDP_TX_META: StaticCell<[NetMeta; 4]> = StaticCell::new();
+    static UDP_TX_BUF: StaticCell<[u8; 2048]> = StaticCell::new();
+    let mut outer_udp = UdpSocket::new(
+        stack,
+        UDP_RX_META.init([NetMeta::EMPTY; 4]),
+        UDP_RX_BUF.init([0u8; 2048]),
+        UDP_TX_META.init([NetMeta::EMPTY; 4]),
+        UDP_TX_BUF.init([0u8; 2048]),
+    );
+    outer_udp.bind(OUTER_UDP_PORT).expect("bind outer UDP");
+    let mut udp = EmbassyUdp::new(outer_udp, SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT));
+
+    // TCP socket and TLS record buffers for the control connection.
+    static TCP_RX: StaticCell<[u8; TCP_BUF_SIZE]> = StaticCell::new();
+    static TCP_TX: StaticCell<[u8; TCP_BUF_SIZE]> = StaticCell::new();
+    static TLS_READ: StaticCell<[u8; TLS_READ_BUF_SIZE]> = StaticCell::new();
+    static TLS_WRITE: StaticCell<[u8; TLS_WRITE_BUF_SIZE]> = StaticCell::new();
+    let mut connector = EmbassyTcpConnector::new(
+        stack,
+        TCP_RX.init([0u8; TCP_BUF_SIZE]),
+        TCP_TX.init([0u8; TCP_BUF_SIZE]),
+        TLS_READ.init([0u8; TLS_READ_BUF_SIZE]),
+        TLS_WRITE.init([0u8; TLS_WRITE_BUF_SIZE]),
+    );
+
+    let control_url = option_env!("CONTROL_URL").unwrap_or("https://controlplane.tailscale.com");
+    let auth_key = option_env!("PREAUTH_KEY").expect("PREAUTH_KEY must be set at build time");
+    let hostname = option_env!("HOSTNAME").unwrap_or("esp32c3");
+
+    let mut crypto = SoftwareCrypto;
+    let machine_key = MachinePrivate::generate(&mut rng);
+    let node_key = NodePrivate::generate(&mut rng);
+    let disco_key = DiscoPrivate::generate(&mut rng);
+
+    static ALLOWED_POOL: StaticCell<[[AllowedIp; MAX_IPS]; MAX_PEERS]> = StaticCell::new();
+    static WG_PEERS: StaticCell<[Peer<'static, REPLAY_WORDS>; MAX_PEERS]> = StaticCell::new();
+    static MAP_BUF: StaticCell<[u8; MAP_BUF_SIZE]> = StaticCell::new();
+
+    let allowed_pool =
+        ALLOWED_POOL.init([[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 0); MAX_IPS]; MAX_PEERS]);
+    let (peers, wg_peers) = PeerTable::<MAX_PEERS, MAX_EPS>::init_borrowed::<
+        _,
+        MAX_IPS,
+        REPLAY_WORDS,
+    >(
+        &mut crypto, &node_key, allowed_pool, Some(WgDuration::from_secs(25))
+    )
+    .expect("init peer slots");
+    let wg_peers = WG_PEERS.init(wg_peers);
+    let tunnel =
+        Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Borrowed(&mut wg_peers[..]));
+    let map_buf = MAP_BUF.init([0u8; MAP_BUF_SIZE]);
+
+    let mut cfg = ClientConfig::new(
+        control_url,
+        hostname,
+        Auth::PreAuthKey(auth_key),
+        machine_key,
+        node_key,
+        disco_key,
+    );
+    // The Tailscale control plane key is stable; providing it skips the `/key`
+    // fetch and saves a TLS connection.
+    cfg.server_key =
+        Some(MachinePublic::parse_str(TAILSCALE_CONTROL_KEY).expect("valid Tailscale control key"));
+    // DERP servers append a self-signed key certificate to their TLS chain,
+    // which the embedded verifier does not handle. Use direct UDP instead.
+    cfg.allow_derp = false;
+    let clock = EmbassyClock;
+
+    info!("Connecting to control server {}", control_url);
+    // Build the node in a heap allocation: TailboneNode is ~17 KiB, and keeping
+    // it inline in the connect future and its return value makes the main
+    // task's DRAM-backed stack overflow during the TLS handshake.
+    let mut node = Node::connect_boxed(
+        &mut connector,
+        &mut udp,
+        &clock,
+        SoftwareCrypto,
+        &mut rng,
+        &cfg,
+        tunnel,
+        peers,
+        ManagedSlice::Borrowed(&mut map_buf[..]),
+    )
+    .await
+    .expect("connect to control plane");
+
+    info!(
+        "Connected as {}: ip={:?}, peers={}",
+        hostname,
+        node.self_node.ipv4(),
+        node.peers.iter().count()
+    );
+
+    // Inner smoltcp sockets: UDP echo on :7777 and HTTP on :80.
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx_payload = [0u8; 512];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_payload = [0u8; 512];
+    let mut inner_udp = smol_udp::Socket::new(
+        PacketBuffer::new(&mut rx_meta[..], &mut rx_payload[..]),
+        PacketBuffer::new(&mut tx_meta[..], &mut tx_payload[..]),
+    );
+    inner_udp.bind(7777).unwrap();
+
+    let mut tcp_rx = [0u8; 512];
+    let mut tcp_tx = [0u8; 512];
+    let mut inner_tcp =
+        smol_tcp::Socket::new(TcpBuffer::new(&mut tcp_rx[..]), TcpBuffer::new(&mut tcp_tx[..]));
+    inner_tcp.listen(80).unwrap();
+
+    let mut sockets = SocketSet::new(Vec::new());
+    let udp_handle = sockets.add(inner_udp);
+    let tcp_handle = sockets.add(inner_tcp);
+
+    info!("Tailscale inner stack ready: HTTP :80, UDP echo :7777");
+
+    let mut echo_scratch = [0u8; 512];
+    let mut http_req_buf = [0u8; 256];
+
+    loop {
+        // UDP echo server on the Tailscale IP :7777.
+        let sock = sockets.get_mut::<smol_udp::Socket>(udp_handle);
+        if let Ok((data, meta)) = sock.recv() {
+            let len = data.len().min(echo_scratch.len());
+            echo_scratch[..len].copy_from_slice(&data[..len]);
+            let _ = sock.send_slice(&echo_scratch[..len], meta.endpoint);
+        }
+
+        // Minimal HTTP server on the Tailscale IP :80.
+        let sock = sockets.get_mut::<smol_tcp::Socket>(tcp_handle);
+        if sock.can_recv() && sock.recv_slice(&mut http_req_buf).is_ok_and(|n| n > 0) {
+            let _ = sock.send_slice(HTTP_RESPONSE);
+            sock.close();
+        } else if matches!(sock.state(), smol_tcp::State::Closed | smol_tcp::State::TimeWait) {
+            let _ = sock.listen(80);
+        }
+
+        node.step(&mut sockets, &mut udp, &clock, &mut rng, WgDuration::from_millis(20)).await;
+    }
+}
