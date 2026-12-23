@@ -237,7 +237,7 @@ impl<
         .map(|node| node.0)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     async fn connect_inner<N, Conn, U, Clk>(
         connector: &mut Conn,
         udp: &mut U,
