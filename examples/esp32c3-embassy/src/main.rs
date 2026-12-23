@@ -16,7 +16,7 @@ use core::net::Ipv4Addr;
 use core::net::SocketAddr;
 use embassy_executor::Spawner;
 use embassy_net::Config as NetConfig;
-use embassy_net::IpAddress;
+
 use embassy_net::IpEndpoint;
 use embassy_net::Runner;
 use embassy_net::Stack;
@@ -221,21 +221,15 @@ impl embedded_io_async::Error for NetError {
 
 fn to_ip_endpoint(addr: SocketAddr) -> Result<IpEndpoint, NetError> {
     match addr {
-        SocketAddr::V4(v4) => Ok(IpEndpoint::new(IpAddress::Ipv4(*v4.ip()), v4.port())),
+        SocketAddr::V4(v4) => Ok(v4.into()),
         SocketAddr::V6(_) => Err(NetError::Io(ErrorKind::AddrNotAvailable)),
-    }
-}
-
-fn from_ip_endpoint(ep: IpEndpoint) -> SocketAddr {
-    match ep.addr {
-        IpAddress::Ipv4(v4) => SocketAddr::new(IpAddr::V4(v4), ep.port),
     }
 }
 
 /// Outer UDP transport backed by an `embassy-net` UDP socket.
 struct EmbassyUdp {
     socket: UdpSocket<'static>,
-    local: Option<SocketAddr>,
+    local: SocketAddr,
 }
 
 impl UdpTransport for EmbassyUdp {
@@ -243,44 +237,29 @@ impl UdpTransport for EmbassyUdp {
 
     async fn send_to(&mut self, buf: &[u8], addr: SocketAddr) -> Result<(), Self::Error> {
         let ep = to_ip_endpoint(addr)?;
-        debug!("outer UDP TX {} bytes to {}", buf.len(), addr);
-        let res = match embassy_time::with_timeout(
-            EmbassyDuration::from_millis(200),
-            async {
-                self.socket.send_to(buf, ep).await.map_err(|_| NetError::Io(ErrorKind::Other))?;
-                self.socket.flush().await;
-                Ok::<(), NetError>(())
-            },
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e),
+        let send = async {
+            self.socket.send_to(buf, ep).await.map_err(|_| NetError::Io(ErrorKind::Other))?;
+            self.socket.flush().await;
+            Ok(())
+        };
+        match embassy_time::with_timeout(EmbassyDuration::from_millis(200), send).await {
+            Ok(res) => res,
             Err(_) => {
-                debug!("outer UDP TX to {} timed out; resetting outer UDP socket", addr);
                 self.socket.close();
-                if self.socket.bind(OUTER_UDP_PORT).is_err() {
-                    debug!("failed to rebind outer UDP socket");
-                }
+                let _ = self.socket.bind(OUTER_UDP_PORT);
                 Err(NetError::Io(ErrorKind::Other))
             }
-        };
-        if let Err(e) = &res {
-            debug!("outer UDP TX to {} failed: {:?}", addr, e);
         }
-        res
     }
 
     async fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Self::Error> {
         let (n, meta) =
             self.socket.recv_from(buf).await.map_err(|_| NetError::Io(ErrorKind::Other))?;
-        let src = from_ip_endpoint(meta.endpoint);
-        debug!("outer UDP RX {} bytes from {}", n, src);
-        Ok((n, src))
+        Ok((n, meta.endpoint.into()))
     }
 
     fn local_addr(&self) -> Option<SocketAddr> {
-        self.local
+        Some(self.local)
     }
 }
 
@@ -301,17 +280,6 @@ struct EmbassyTcpConnector {
     tls_buffers: Option<TlsBuffers>,
 }
 
-impl EmbassyTcpConnector {
-    async fn resolve(&self, host: &str) -> Result<IpAddress, NetError> {
-        let addrs = self
-            .stack
-            .dns_query(host, DnsQueryType::A)
-            .await
-            .map_err(|_| NetError::Io(ErrorKind::AddrNotAvailable))?;
-        addrs.first().copied().ok_or(NetError::Io(ErrorKind::AddrNotAvailable))
-    }
-}
-
 impl TcpConnector for EmbassyTcpConnector {
     type Stream = EmbassyStream;
     type Error = NetError;
@@ -322,7 +290,12 @@ impl TcpConnector for EmbassyTcpConnector {
         port: u16,
         tls: bool,
     ) -> Result<Self::Stream, Self::Error> {
-        let ip = self.resolve(host).await?;
+        let addrs = self
+            .stack
+            .dns_query(host, DnsQueryType::A)
+            .await
+            .map_err(|_| NetError::Io(ErrorKind::AddrNotAvailable))?;
+        let ip = *addrs.first().ok_or(NetError::Io(ErrorKind::AddrNotAvailable))?;
         let mut socket = self.socket.take().ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
         socket.set_timeout(Some(EmbassyDuration::from_secs(10)));
         socket
@@ -645,7 +618,7 @@ async fn main(spawner: Spawner) -> ! {
     outer_udp.bind(OUTER_UDP_PORT).expect("bind outer UDP");
     let mut udp = EmbassyUdp {
         socket: outer_udp,
-        local: Some(SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT)),
+        local: SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT),
     };
     info!("Tailscale outer UDP listening on :{}", OUTER_UDP_PORT);
 
