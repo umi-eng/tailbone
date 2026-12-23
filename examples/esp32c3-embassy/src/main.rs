@@ -152,15 +152,6 @@ impl rand_core::RngCore for EspRng {
 
 impl rand_core::CryptoRng for EspRng {}
 
-/// Placeholder signature type; the example does not use client certificates.
-struct NoSignature;
-
-impl AsRef<[u8]> for NoSignature {
-    fn as_ref(&self) -> &[u8] {
-        &[]
-    }
-}
-
 /// TLS provider that verifies the server chain against ISRG Root X1.
 struct TlsProvider {
     rng: EspRng,
@@ -169,7 +160,7 @@ struct TlsProvider {
 
 impl CryptoProvider for TlsProvider {
     type CipherSuite = Aes128GcmSha256;
-    type Signature = NoSignature;
+    type Signature = [u8; 0];
 
     fn rng(&mut self) -> impl rand_core::CryptoRngCore {
         &mut self.rng
