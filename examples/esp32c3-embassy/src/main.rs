@@ -259,7 +259,7 @@ async fn main(spawner: Spawner) -> ! {
 
     info!("Connecting to control server {}", control_url);
     log_heap("before connect");
-    // Build the node in a heap allocation: TailboneNode is ~28 KiB, and keeping
+    // Build the node in a heap allocation: TailboneNode is ~21 KiB, and keeping
     // it inline in the connect future and its return value makes the main
     // task's DRAM-backed stack overflow during the TLS handshake.
     let mut node = Node::connect_boxed(

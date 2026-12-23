@@ -30,13 +30,15 @@ use tailbone_client::MagicRouter;
 use tailbone_client::SendPath;
 use tailbone_client::router::encode_src_addr;
 use tailbone_proto::Clock;
-use tailbone_proto::CollectSink;
 use tailbone_proto::DerpMap;
 use tailbone_proto::DiscoPrivate;
+use tailbone_proto::MapSink;
 use tailbone_proto::MapStreamParser;
 use tailbone_proto::MapUpdate;
 use tailbone_proto::NodePrivate;
 use tailbone_proto::NodePublic;
+use tailbone_proto::PeerInfo;
+use tailbone_proto::PeerPatch;
 use tailbone_proto::PeerTable;
 use tailbone_proto::SelfNode;
 use tailbone_proto::TcpConnector;
@@ -54,6 +56,47 @@ use wg_smoltcp::DEFAULT_MTU;
 use wg_smoltcp::IngestResult;
 use wg_smoltcp::WgDevice;
 use wg_smoltcp::to_smoltcp_instant;
+
+fn apply_self_addresses(iface: &mut Interface, self_node: &SelfNode) {
+    let mut first_v4 = None;
+    #[cfg(feature = "proto-ipv6")]
+    let mut first_v6 = None;
+
+    iface.update_ip_addrs(|addrs| {
+        addrs.clear();
+        for cidr in &self_node.addresses {
+            match cidr.addr() {
+                #[cfg(feature = "proto-ipv4")]
+                IpAddr::V4(v4) => {
+                    let smol_ip = Ipv4Address::from_octets(v4.octets());
+                    if first_v4.is_none() {
+                        first_v4 = Some(smol_ip);
+                    }
+                    let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(smol_ip, cidr.prefix_len())));
+                }
+                #[cfg(feature = "proto-ipv6")]
+                IpAddr::V6(v6) => {
+                    let smol_ip = Ipv6Address::from_octets(v6.octets());
+                    if first_v6.is_none() {
+                        first_v6 = Some(smol_ip);
+                    }
+                    let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(smol_ip, cidr.prefix_len())));
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+    });
+
+    #[cfg(feature = "proto-ipv4")]
+    if let Some(gw) = first_v4 {
+        let _ = iface.routes_mut().add_default_ipv4_route(gw);
+    }
+    #[cfg(feature = "proto-ipv6")]
+    if let Some(gw) = first_v6 {
+        let _ = iface.routes_mut().add_default_ipv6_route(gw);
+    }
+}
 
 fn wg_packet_kind(pkt: &[u8]) -> &'static str {
     match pkt.first() {
@@ -136,6 +179,168 @@ impl<T> NodeStorage for BoxedNode<T> {
     }
 }
 
+struct NodeMapSink<
+    'n,
+    'a,
+    C: Crypto,
+    const MAX_PEERS: usize,
+    const MAX_IPS: usize,
+    const MAX_EPS: usize,
+    const MAX_REGIONS: usize,
+    const MTU: usize,
+    const BUF_SIZE: usize,
+    const REPLAY_WORDS: usize,
+> {
+    peers: &'n mut PeerTable<'a, MAX_PEERS, MAX_EPS>,
+    wg: &'n mut WgDevice<'a, C, MTU, BUF_SIZE, REPLAY_WORDS>,
+    iface: &'n mut Interface,
+    node_priv: &'n NodePrivate,
+    disco_priv: &'n DiscoPrivate,
+    self_node: &'n mut SelfNode,
+    derp_map: &'n mut DerpMap<MAX_REGIONS>,
+    keep_alive: bool,
+    self_changed: bool,
+    peers_seen: usize,
+    peers_changed: usize,
+    peers_removed: usize,
+    patches_seen: usize,
+}
+
+impl<
+    'n,
+    'a,
+    C: Crypto,
+    const MAX_PEERS: usize,
+    const MAX_IPS: usize,
+    const MAX_EPS: usize,
+    const MAX_REGIONS: usize,
+    const MTU: usize,
+    const BUF_SIZE: usize,
+    const REPLAY_WORDS: usize,
+> NodeMapSink<'n, 'a, C, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS, MTU, BUF_SIZE, REPLAY_WORDS>
+{
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        peers: &'n mut PeerTable<'a, MAX_PEERS, MAX_EPS>,
+        wg: &'n mut WgDevice<'a, C, MTU, BUF_SIZE, REPLAY_WORDS>,
+        iface: &'n mut Interface,
+        node_priv: &'n NodePrivate,
+        disco_priv: &'n DiscoPrivate,
+        self_node: &'n mut SelfNode,
+        derp_map: &'n mut DerpMap<MAX_REGIONS>,
+    ) -> Self {
+        Self {
+            peers,
+            wg,
+            iface,
+            node_priv,
+            disco_priv,
+            self_node,
+            derp_map,
+            keep_alive: false,
+            self_changed: false,
+            peers_seen: 0,
+            peers_changed: 0,
+            peers_removed: 0,
+            patches_seen: 0,
+        }
+    }
+}
+
+impl<
+    'n,
+    'a,
+    C: Crypto,
+    const MAX_PEERS: usize,
+    const MAX_IPS: usize,
+    const MAX_EPS: usize,
+    const MAX_REGIONS: usize,
+    const MTU: usize,
+    const BUF_SIZE: usize,
+    const REPLAY_WORDS: usize,
+> MapSink<MAX_IPS, MAX_EPS, MAX_REGIONS>
+    for NodeMapSink<
+        'n,
+        'a,
+        C,
+        MAX_PEERS,
+        MAX_IPS,
+        MAX_EPS,
+        MAX_REGIONS,
+        MTU,
+        BUF_SIZE,
+        REPLAY_WORDS,
+    >
+{
+    fn begin_message(&mut self) {
+        self.peers.begin_message();
+        self.keep_alive = false;
+        self.self_changed = false;
+        self.peers_seen = 0;
+        self.peers_changed = 0;
+        self.peers_removed = 0;
+        self.patches_seen = 0;
+    }
+
+    fn on_keep_alive(&mut self, keep_alive: bool) {
+        self.keep_alive = keep_alive;
+    }
+
+    fn on_self_node(&mut self, node: &SelfNode) {
+        *self.self_node = node.clone();
+        apply_self_addresses(self.iface, self.self_node);
+        self.self_changed = true;
+    }
+
+    fn begin_full_peers(&mut self) {
+        self.peers.begin_full_peers();
+    }
+
+    fn on_peer(&mut self, peer: &PeerInfo<MAX_IPS, MAX_EPS>, full: bool) {
+        debug!(
+            "map peer id={} full={} allowed_ips={:?} endpoints={:?} disco_key={}",
+            peer.id,
+            full,
+            peer.allowed_ips,
+            peer.endpoints,
+            peer.disco_key.is_some()
+        );
+        self.peers.apply_peer(self.wg.tunnel_mut(), self.node_priv, self.disco_priv, peer);
+        if full {
+            self.peers_seen += 1;
+        } else {
+            self.peers_changed += 1;
+        }
+    }
+
+    fn on_peer_removed(&mut self, id: u64) {
+        self.peers.remove_by_id(self.wg.tunnel_mut(), self.node_priv, id);
+        self.peers_removed += 1;
+    }
+
+    fn on_peer_patch(&mut self, patch: &PeerPatch<MAX_EPS>) {
+        self.peers.apply_patch(self.wg.tunnel_mut(), self.disco_priv, patch);
+        self.patches_seen += 1;
+    }
+
+    fn on_derp_map(&mut self, map: &DerpMap<MAX_REGIONS>) {
+        *self.derp_map = map.clone();
+    }
+
+    fn end_message(&mut self) {
+        self.peers.finish_update(self.wg.tunnel_mut(), self.node_priv);
+        debug!(
+            "map update: keep_alive={} self_changed={} peers={} changed={} removed={} patches={}",
+            self.keep_alive,
+            self.self_changed,
+            self.peers_seen,
+            self.peers_changed,
+            self.peers_removed,
+            self.patches_seen
+        );
+    }
+}
+
 pub struct TailboneNode<
     'a,
     S: TcpStream,
@@ -159,7 +364,6 @@ pub struct TailboneNode<
     node_priv: NodePrivate,
     disco_priv: DiscoPrivate,
     map_parser: MapStreamParser<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
-    map_sink: CollectSink<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
     udp_rx_buf: [u8; 2048],
     derp_rx_buf: [u8; 2048],
     preferred_derp: u16,
@@ -312,7 +516,6 @@ impl<
             node_priv: cfg.node_key.clone(),
             disco_priv: cfg.disco_key.clone(),
             map_parser: MapStreamParser::new(),
-            map_sink: CollectSink::default(),
             udp_rx_buf: [0u8; 2048],
             derp_rx_buf: [0u8; 2048],
             preferred_derp: 0,
@@ -327,18 +530,25 @@ impl<
 
         // Wait for the initial netmap containing our Tailscale IP + DERPMap + peers.
         loop {
-            let update: MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS> = {
+            {
                 let node = &mut *node;
+                let mut sink = NodeMapSink::new(
+                    &mut node.peers,
+                    &mut node.wg,
+                    &mut node.iface,
+                    &node.node_priv,
+                    &node.disco_priv,
+                    &mut node.self_node,
+                    &mut node.derp_map,
+                );
                 node.control
-                    .next_map_update::<Conn::Error, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
+                    .next_map_into::<Conn::Error, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
                         &mut node.map_parser,
-                        &mut node.map_sink,
+                        &mut sink,
                     )
-                    .await?
-            };
-            let got_self = update.self_node.is_some();
-            node.apply_map_update(&update);
-            if got_self || !node.self_node.addresses.is_empty() {
+                    .await?;
+            }
+            if node.self_node.id != 0 || !node.self_node.addresses.is_empty() {
                 break;
             }
         }
@@ -484,44 +694,7 @@ impl<
     }
 
     fn apply_self_addresses(&mut self) {
-        let mut first_v4 = None;
-        #[cfg(feature = "proto-ipv6")]
-        let mut first_v6 = None;
-
-        self.iface.update_ip_addrs(|addrs| {
-            addrs.clear();
-            for cidr in &self.self_node.addresses {
-                match cidr.addr() {
-                    #[cfg(feature = "proto-ipv4")]
-                    IpAddr::V4(v4) => {
-                        let smol_ip = Ipv4Address::from_octets(v4.octets());
-                        if first_v4.is_none() {
-                            first_v4 = Some(smol_ip);
-                        }
-                        let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(smol_ip, cidr.prefix_len())));
-                    }
-                    #[cfg(feature = "proto-ipv6")]
-                    IpAddr::V6(v6) => {
-                        let smol_ip = Ipv6Address::from_octets(v6.octets());
-                        if first_v6.is_none() {
-                            first_v6 = Some(smol_ip);
-                        }
-                        let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(smol_ip, cidr.prefix_len())));
-                    }
-                    #[allow(unreachable_patterns)]
-                    _ => {}
-                }
-            }
-        });
-
-        #[cfg(feature = "proto-ipv4")]
-        if let Some(gw) = first_v4 {
-            let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
-        }
-        #[cfg(feature = "proto-ipv6")]
-        if let Some(gw) = first_v6 {
-            let _ = self.iface.routes_mut().add_default_ipv6_route(gw);
-        }
+        apply_self_addresses(&mut self.iface, &self.self_node);
     }
 
     /// Pumps the inner smoltcp stack, WireGuard timers, and awaits the next control/DERP/UDP/timer event.
@@ -555,13 +728,28 @@ impl<
 
         // Wait for the earliest of: UDP RX, DERP RX, Control MapUpdate, or timer tick.
         if self.derp.is_some() {
-            let udp_fut = udp.recv_from(&mut self.udp_rx_buf);
-            let derp_ref = self.derp.as_mut().unwrap();
-            let derp_fut = derp_ref.recv_event::<()>(&mut self.derp_rx_buf);
+            let Self {
+                udp_rx_buf,
+                derp,
+                derp_rx_buf,
+                control,
+                map_parser,
+                peers,
+                wg,
+                iface,
+                node_priv,
+                disco_priv,
+                self_node,
+                derp_map,
+                ..
+            } = self;
+            let udp_fut = udp.recv_from(udp_rx_buf);
+            let derp_fut = derp.as_mut().unwrap().recv_event::<()>(derp_rx_buf);
+            let mut sink =
+                NodeMapSink::new(peers, wg, iface, node_priv, disco_priv, self_node, derp_map);
             let ctrl_or_timer = select(
-                self.control.next_map_update::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
-                    &mut self.map_parser,
-                    &mut self.map_sink,
+                control.next_map_into::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
+                    map_parser, &mut sink,
                 ),
                 clock.sleep(wait),
             );
@@ -579,9 +767,7 @@ impl<
                     debug!("DERP recv error: {:?}", e);
                     self.derp = None;
                 }
-                Either3::Third(Either::First(Ok(update))) => {
-                    self.apply_map_update(&update);
-                }
+                Either3::Third(Either::First(Ok(()))) => {}
                 Either3::Third(Either::First(Err(e))) => {
                     warn!("control map update error: {:?}", e);
                     clock.sleep(Duration::from_secs(1)).await;
@@ -589,12 +775,25 @@ impl<
                 Either3::Third(Either::Second(())) => {}
             }
         } else {
-            let udp_fut = udp.recv_from(&mut self.udp_rx_buf);
-            let ctrl_fut =
-                self.control.next_map_update::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
-                    &mut self.map_parser,
-                    &mut self.map_sink,
-                );
+            let Self {
+                udp_rx_buf,
+                control,
+                map_parser,
+                peers,
+                wg,
+                iface,
+                node_priv,
+                disco_priv,
+                self_node,
+                derp_map,
+                ..
+            } = self;
+            let udp_fut = udp.recv_from(udp_rx_buf);
+            let mut sink =
+                NodeMapSink::new(peers, wg, iface, node_priv, disco_priv, self_node, derp_map);
+            let ctrl_fut = control.next_map_into::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
+                map_parser, &mut sink,
+            );
             let timer_fut = clock.sleep(wait);
             match select3(udp_fut, ctrl_fut, timer_fut).await {
                 Either3::First(Ok((n, src))) => {
@@ -603,9 +802,7 @@ impl<
                 Either3::First(Err(e)) => {
                     debug!("outer UDP recv error: {:?}", e);
                 }
-                Either3::Second(Ok(update)) => {
-                    self.apply_map_update(&update);
-                }
+                Either3::Second(Ok(())) => {}
                 Either3::Second(Err(e)) => {
                     warn!("control map update error: {:?}", e);
                     clock.sleep(Duration::from_secs(1)).await;
