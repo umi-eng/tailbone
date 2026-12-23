@@ -10,7 +10,10 @@ use core::fmt::Write as _;
 use core::net::SocketAddr;
 use embedded_io_async::Read as _;
 use embedded_io_async::Write as _;
+use tailbone_proto::CollectSink;
 use tailbone_proto::MachinePublic;
+use tailbone_proto::MapSink;
+use tailbone_proto::MapStreamParser;
 use tailbone_proto::MapUpdate;
 use tailbone_proto::TcpConnector;
 use tailbone_proto::TcpStream;
@@ -25,7 +28,6 @@ use tailbone_proto::control::find_http_head_end;
 use tailbone_proto::control::is_chunked_encoding;
 use tailbone_proto::control::parse_content_length;
 use tailbone_proto::control::parse_http_status_line;
-use tailbone_proto::control::parse_map_response;
 use tailbone_proto::control::parse_register_response;
 use tailbone_proto::control::parse_server_key_response;
 use tailbone_proto::noise::HANDSHAKE_HEADER_NAME;
@@ -370,6 +372,28 @@ impl<S: TcpStream, C: Crypto> ControlClient<S, C> {
         Ok(())
     }
 
+    /// Streams the next map response from the control stream into `sink`.
+    ///
+    /// `parser` and `sink` must outlive any individual call because the future
+    /// is cancel-safe: partial JSON state and accumulated sink output survive
+    /// cancellation (e.g. an unrelated wake-up in a `select`) and resume on the
+    /// next call.
+    pub async fn next_map_into<
+        CE,
+        const MAX_PEERS: usize,
+        const MAX_IPS: usize,
+        const MAX_EPS: usize,
+        const MAX_REGIONS: usize,
+    >(
+        &mut self,
+        parser: &mut MapStreamParser<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
+        sink: &mut impl MapSink<MAX_IPS, MAX_EPS, MAX_REGIONS>,
+    ) -> Result<(), ControlClientError<CE, S::Error>> {
+        self.h2.read_map_frame_chunks(|chunk| parser.feed(chunk, sink)).await?;
+        parser.finish_frame().map_err(ControlError::from)?;
+        Ok(())
+    }
+
     pub async fn next_map_update<
         CE,
         const MAX_PEERS: usize,
@@ -378,11 +402,12 @@ impl<S: TcpStream, C: Crypto> ControlClient<S, C> {
         const MAX_REGIONS: usize,
     >(
         &mut self,
-        frame_buf: &mut [u8],
+        parser: &mut MapStreamParser<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
+        sink: &mut CollectSink<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
     ) -> Result<MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>, ControlClientError<CE, S::Error>>
     {
-        let len = self.h2.read_map_frame(frame_buf).await?;
-        Ok(parse_map_response(&frame_buf[..len])?)
+        self.next_map_into::<CE, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(parser, sink).await?;
+        Ok(core::mem::take(&mut sink.update))
     }
 }
 

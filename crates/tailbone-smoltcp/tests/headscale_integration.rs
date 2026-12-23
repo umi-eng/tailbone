@@ -236,7 +236,7 @@ async fn spawn_node(
     allow_direct: bool,
     allow_derp: bool,
     advertise_local_udp: bool,
-) -> (TestNode, StdUdpTransport, StdClock, StdRng) {
+) -> (Box<TestNode>, StdUdpTransport, StdClock, StdRng) {
     let mut rng = StdRng::from_seed(seed);
     let mut crypto = SoftwareCrypto;
     let machine_key = MachinePrivate::generate(&mut rng);
@@ -270,7 +270,7 @@ async fn spawn_node(
     cfg.allow_direct = allow_direct;
     cfg.allow_derp = allow_derp;
 
-    let node = TestNode::connect(
+    let node = TestNode::connect_boxed(
         &mut connector,
         &mut udp,
         &clock,
@@ -279,7 +279,6 @@ async fn spawn_node(
         &cfg,
         tunnel,
         peers,
-        ManagedSlice::Owned(vec![0u8; 32 * 1024]),
     )
     .await
     .expect("TailboneNode::connect failed");

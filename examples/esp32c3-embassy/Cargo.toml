@@ -41,7 +41,7 @@ embassy-net = { version = "0.9", features = ["udp", "tcp", "dhcpv4", "dns", "med
 esp-hal = { version = "1.1.2", features = ["esp32c3", "log-04", "unstable"] }
 esp-radio = { version = "0.18.0", features = ["esp32c3", "log-04", "wifi", "unstable"] }
 esp-rtos = { version = "0.3.0", features = ["esp32c3", "esp-radio", "embassy", "log-04"] }
-esp-alloc = { version = "0.10.0", features = ["esp32c3"] }
+esp-alloc = { version = "0.10.0", features = ["esp32c3", "internal-heap-stats"] }
 esp-backtrace = { version = "0.19.0", features = ["esp32c3", "panic-handler", "println"] }
 esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c3"] }
 esp-println = { version = "0.17.0", features = ["esp32c3", "log-04"] }

@@ -8,7 +8,6 @@ use embassy_futures::select::select;
 use embassy_futures::select::select3;
 use log::debug;
 use log::warn;
-use managed::ManagedSlice;
 use smoltcp::iface::Config as IfaceConfig;
 use smoltcp::iface::Interface;
 use smoltcp::iface::SocketSet;
@@ -31,8 +30,10 @@ use tailbone_client::MagicRouter;
 use tailbone_client::SendPath;
 use tailbone_client::router::encode_src_addr;
 use tailbone_proto::Clock;
+use tailbone_proto::CollectSink;
 use tailbone_proto::DerpMap;
 use tailbone_proto::DiscoPrivate;
+use tailbone_proto::MapStreamParser;
 use tailbone_proto::MapUpdate;
 use tailbone_proto::NodePrivate;
 use tailbone_proto::NodePublic;
@@ -157,7 +158,8 @@ pub struct TailboneNode<
     pub self_node: SelfNode,
     node_priv: NodePrivate,
     disco_priv: DiscoPrivate,
-    map_buf: ManagedSlice<'a, u8>,
+    map_parser: MapStreamParser<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
+    map_sink: CollectSink<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
     udp_rx_buf: [u8; 2048],
     derp_rx_buf: [u8; 2048],
     preferred_derp: u16,
@@ -195,7 +197,6 @@ impl<
         cfg: &ClientConfig<'_>,
         tunnel: Tunnel<'a, C, REPLAY_WORDS>,
         peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
-        map_buf: ManagedSlice<'a, u8>,
     ) -> Result<Self, NodeError<Conn::Error, S::Error, U::Error>>
     where
         Conn: TcpConnector<Stream = S>,
@@ -203,7 +204,7 @@ impl<
         Clk: Clock,
     {
         Self::connect_inner::<InlineNode<Self>, Conn, U, Clk>(
-            connector, udp, clock, crypto, rng, cfg, tunnel, peers, map_buf,
+            connector, udp, clock, crypto, rng, cfg, tunnel, peers,
         )
         .await
         .map(|node| node.0)
@@ -223,7 +224,6 @@ impl<
         cfg: &ClientConfig<'_>,
         tunnel: Tunnel<'a, C, REPLAY_WORDS>,
         peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
-        map_buf: ManagedSlice<'a, u8>,
     ) -> Result<Box<Self>, NodeError<Conn::Error, S::Error, U::Error>>
     where
         Conn: TcpConnector<Stream = S>,
@@ -231,7 +231,7 @@ impl<
         Clk: Clock,
     {
         Self::connect_inner::<BoxedNode<Self>, Conn, U, Clk>(
-            connector, udp, clock, crypto, rng, cfg, tunnel, peers, map_buf,
+            connector, udp, clock, crypto, rng, cfg, tunnel, peers,
         )
         .await
         .map(|node| node.0)
@@ -247,7 +247,6 @@ impl<
         cfg: &ClientConfig<'_>,
         tunnel: Tunnel<'a, C, REPLAY_WORDS>,
         peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
-        map_buf: ManagedSlice<'a, u8>,
     ) -> Result<N, NodeError<Conn::Error, S::Error, U::Error>>
     where
         Conn: TcpConnector<Stream = S>,
@@ -312,7 +311,8 @@ impl<
             self_node: SelfNode::default(),
             node_priv: cfg.node_key.clone(),
             disco_priv: cfg.disco_key.clone(),
-            map_buf,
+            map_parser: MapStreamParser::new(),
+            map_sink: CollectSink::default(),
             udp_rx_buf: [0u8; 2048],
             derp_rx_buf: [0u8; 2048],
             preferred_derp: 0,
@@ -331,7 +331,8 @@ impl<
                 let node = &mut *node;
                 node.control
                     .next_map_update::<Conn::Error, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
-                        &mut node.map_buf,
+                        &mut node.map_parser,
+                        &mut node.map_sink,
                     )
                     .await?
             };
@@ -559,7 +560,8 @@ impl<
             let derp_fut = derp_ref.recv_event::<()>(&mut self.derp_rx_buf);
             let ctrl_or_timer = select(
                 self.control.next_map_update::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
-                    &mut self.map_buf,
+                    &mut self.map_parser,
+                    &mut self.map_sink,
                 ),
                 clock.sleep(wait),
             );
@@ -588,9 +590,11 @@ impl<
             }
         } else {
             let udp_fut = udp.recv_from(&mut self.udp_rx_buf);
-            let ctrl_fut = self
-                .control
-                .next_map_update::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(&mut self.map_buf);
+            let ctrl_fut =
+                self.control.next_map_update::<(), MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
+                    &mut self.map_parser,
+                    &mut self.map_sink,
+                );
             let timer_fut = clock.sleep(wait);
             match select3(udp_fut, ctrl_fut, timer_fut).await {
                 Either3::First(Ok((n, src))) => {

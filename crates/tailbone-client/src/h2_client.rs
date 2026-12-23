@@ -422,6 +422,136 @@ impl<S: TcpStream, C: Crypto> H2Client<S, C> {
         Ok(stream_id)
     }
 
+    /// Cancel-safe: streams the next 4-byte LE length-prefixed MapResponse
+    /// directly into `on_bytes` in arbitrarily sized chunks. `on_bytes` is
+    /// invoked synchronously without any `.await` between consuming bytes from
+    /// the transport and handing them to the callback, so the future can be
+    /// cancelled at any await point and resumed without losing data.
+    pub async fn read_map_frame_chunks(
+        &mut self,
+        mut on_bytes: impl FnMut(&[u8]),
+    ) -> Result<(), H2Error<S::Error>> {
+        let stream_id = self.map_stream_id.ok_or(H2Error::Protocol)?;
+        loop {
+            // Stream bytes from an in-progress DATA frame on the map stream.
+            if self.data_rem > 0 {
+                let avail = self.noise.fill_plaintext().await?;
+                let take = avail.len().min(self.data_rem);
+                let consumed = match self.map_body_target {
+                    None => {
+                        let need = 4 - self.map_len_got;
+                        let n = take.min(need);
+                        self.map_len_buf[self.map_len_got..self.map_len_got + n]
+                            .copy_from_slice(&avail[..n]);
+                        self.map_len_got += n;
+                        if self.map_len_got == 4 {
+                            let target = u32::from_le_bytes(self.map_len_buf) as usize;
+                            self.map_len_got = 0;
+                            self.map_body_got = 0;
+                            self.map_body_target = Some(target);
+                        }
+                        n
+                    }
+                    Some(target) => {
+                        let need = target - self.map_body_got;
+                        let n = take.min(need);
+                        if n > 0 {
+                            on_bytes(&avail[..n]);
+                            self.map_body_got += n;
+                        }
+                        n
+                    }
+                };
+                self.noise.consume_plaintext(consumed);
+                self.data_rem -= consumed;
+
+                if self.data_rem == 0 {
+                    if self.pad_rem > 0 {
+                        self.discard_rem = self.pad_rem;
+                        self.pad_rem = 0;
+                        self.drain_discard().await?;
+                    }
+                    if self.data_end_stream {
+                        self.map_eof = true;
+                    }
+                    let f_len = self.data_frame_len;
+                    let f_sid = self.data_stream_id;
+                    self.data_frame_len = 0;
+                    self.replenish_window(f_sid, f_len).await?;
+                }
+
+                if let Some(target) = self.map_body_target
+                    && self.map_body_got == target
+                {
+                    self.map_body_target = None;
+                    self.map_body_got = 0;
+                    return Ok(());
+                }
+                continue;
+            }
+
+            if self.map_eof {
+                return Err(H2Error::Stream(StreamError::Eof));
+            }
+
+            let hdr = self.read_header().await?;
+            if self.handle_control_frame(hdr).await? {
+                continue;
+            }
+            if hdr.stream_id != stream_id {
+                self.discard_rem = hdr.length as usize;
+                self.drain_discard().await?;
+                if hdr.frame_type == FRAME_DATA && hdr.length > 0 {
+                    self.replenish_window(hdr.stream_id, hdr.length).await?;
+                }
+                continue;
+            }
+            match hdr.frame_type {
+                FRAME_DATA => {
+                    let total = hdr.length as usize;
+                    let (data_len, pad_len) = if hdr.flags & FLAG_PADDED != 0 {
+                        let mut p = [0u8; 1];
+                        self.noise.read_exact(&mut p).await?;
+                        let pad = p[0] as usize;
+                        (total.checked_sub(1 + pad).ok_or(H2Error::Protocol)?, pad)
+                    } else {
+                        (total, 0)
+                    };
+                    if data_len == 0 {
+                        if pad_len > 0 {
+                            self.discard_rem = pad_len;
+                            self.drain_discard().await?;
+                        }
+                        if hdr.flags & FLAG_END_STREAM != 0 {
+                            self.map_eof = true;
+                        }
+                        self.replenish_window(stream_id, hdr.length).await?;
+                    } else {
+                        self.data_rem = data_len;
+                        self.pad_rem = pad_len;
+                        self.data_stream_id = stream_id;
+                        self.data_frame_len = hdr.length;
+                        self.data_end_stream = hdr.flags & FLAG_END_STREAM != 0;
+                    }
+                }
+                FRAME_RST_STREAM => {
+                    let mut code = [0u8; 4];
+                    if hdr.length == 4 {
+                        self.noise.read_exact(&mut code).await?;
+                    } else {
+                        self.discard_rem = hdr.length as usize;
+                        self.drain_discard().await?;
+                    }
+                    return Err(H2Error::StreamReset(u32::from_be_bytes(code)));
+                }
+                _ => {
+                    self.discard_rem = hdr.length as usize;
+                    self.drain_discard().await?;
+                }
+            }
+        }
+    }
+
     /// Cancel-safe: streams the next 4-byte LE length-prefixed MapResponse directly into `out`.
     pub async fn read_map_frame(&mut self, out: &mut [u8]) -> Result<usize, H2Error<S::Error>> {
         let stream_id = self.map_stream_id.ok_or(H2Error::Protocol)?;

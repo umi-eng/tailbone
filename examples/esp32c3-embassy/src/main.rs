@@ -25,6 +25,7 @@ use embassy_net::StackResources;
 use embassy_net::udp::PacketMetadata as NetMeta;
 use embassy_net::udp::UdpSocket;
 use embassy_time::Duration as EmbassyDuration;
+use embassy_time::Instant as EmbassyInstant;
 use embassy_time::Timer;
 use esp_alloc as _;
 use esp_backtrace as _;
@@ -74,6 +75,22 @@ use crate::tls::TLS_WRITE_BUF_SIZE;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+/// Logs current, peak, and available heap usage in bytes and KiB.
+fn log_heap(stage: &str) {
+    let stats = esp_alloc::HEAP.stats();
+    let used = stats.current_usage;
+    let max = stats.max_usage;
+    let total = stats.size;
+    let available = total.saturating_sub(used);
+    info!(
+        "heap [{stage}]: used {used} B ({} KiB), max {max} B ({} KiB), available {available} B ({} KiB), total {total} B ({} KiB)",
+        used / 1024,
+        max / 1024,
+        available / 1024,
+        total / 1024,
+    );
+}
+
 const MAX_PEERS: usize = 8;
 const MAX_IPS: usize = 4;
 const MAX_EPS: usize = 4;
@@ -81,7 +98,6 @@ const MAX_REGIONS: usize = 4;
 const MTU: usize = 1420;
 const BUF_SIZE: usize = 1488;
 const REPLAY_WORDS: usize = 4;
-const MAP_BUF_SIZE: usize = 32 * 1024;
 const TCP_BUF_SIZE: usize = 2048;
 const TAILSCALE_CONTROL_KEY: &str =
     "mkey:7d2792f9c98d753d2042471536801949104c247f95eac770f8fb321595e2173b";
@@ -127,6 +143,7 @@ async fn main(spawner: Spawner) -> ! {
 
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 32 * 1024);
+    log_heap("init");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
@@ -167,6 +184,7 @@ async fn main(spawner: Spawner) -> ! {
     let net_cfg = stack.config_v4().expect("no IPv4 configuration after DHCP");
     let local_ip = net_cfg.address.address();
     info!("Wi-Fi IPv4: {}", local_ip);
+    log_heap("wifi up");
 
     // Outer UDP socket for Tailscale/WireGuard traffic.
     static UDP_RX_META: StaticCell<[NetMeta; 4]> = StaticCell::new();
@@ -207,7 +225,6 @@ async fn main(spawner: Spawner) -> ! {
 
     static ALLOWED_POOL: StaticCell<[[AllowedIp; MAX_IPS]; MAX_PEERS]> = StaticCell::new();
     static WG_PEERS: StaticCell<[Peer<'static, REPLAY_WORDS>; MAX_PEERS]> = StaticCell::new();
-    static MAP_BUF: StaticCell<[u8; MAP_BUF_SIZE]> = StaticCell::new();
 
     let allowed_pool =
         ALLOWED_POOL.init([[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 0); MAX_IPS]; MAX_PEERS]);
@@ -222,7 +239,6 @@ async fn main(spawner: Spawner) -> ! {
     let wg_peers = WG_PEERS.init(wg_peers);
     let tunnel =
         Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Borrowed(&mut wg_peers[..]));
-    let map_buf = MAP_BUF.init([0u8; MAP_BUF_SIZE]);
 
     let mut cfg = ClientConfig::new(
         control_url,
@@ -242,7 +258,8 @@ async fn main(spawner: Spawner) -> ! {
     let clock = EmbassyClock;
 
     info!("Connecting to control server {}", control_url);
-    // Build the node in a heap allocation: TailboneNode is ~17 KiB, and keeping
+    log_heap("before connect");
+    // Build the node in a heap allocation: TailboneNode is ~28 KiB, and keeping
     // it inline in the connect future and its return value makes the main
     // task's DRAM-backed stack overflow during the TLS handshake.
     let mut node = Node::connect_boxed(
@@ -254,7 +271,6 @@ async fn main(spawner: Spawner) -> ! {
         &cfg,
         tunnel,
         peers,
-        ManagedSlice::Borrowed(&mut map_buf[..]),
     )
     .await
     .expect("connect to control plane");
@@ -265,6 +281,7 @@ async fn main(spawner: Spawner) -> ! {
         node.self_node.ipv4(),
         node.peers.iter().count()
     );
+    log_heap("connected");
 
     // Inner smoltcp sockets: UDP echo on :7777 and HTTP on :80.
     let mut rx_meta = [PacketMetadata::EMPTY; 2];
@@ -291,8 +308,13 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut echo_scratch = [0u8; 512];
     let mut http_req_buf = [0u8; 256];
+    let mut last_heap_log = EmbassyInstant::now();
 
     loop {
+        if last_heap_log.elapsed() >= EmbassyDuration::from_secs(10) {
+            log_heap("running");
+            last_heap_log = EmbassyInstant::now();
+        }
         // UDP echo server on the Tailscale IP :7777.
         let sock = sockets.get_mut::<smol_udp::Socket>(udp_handle);
         if let Ok((data, meta)) = sock.recv() {
