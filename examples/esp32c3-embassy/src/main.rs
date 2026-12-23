@@ -55,6 +55,7 @@ use log::debug;
 use log::error;
 use log::info;
 use log::warn;
+use rand_core::RngCore;
 use smoltcp::iface::SocketSet;
 use smoltcp::iface::SocketStorage;
 use smoltcp::socket::tcp as smol_tcp;
@@ -118,24 +119,19 @@ type Node = TailboneNode<
     REPLAY_WORDS,
 >;
 
-/// ESP32-C3 hardware RNG-backed randomness source.
-struct HardwareRng(Rng);
+/// ESP32-C3 hardware RNG-backed randomness source for Tailscale and TLS.
+struct EspRng(Rng);
 
-impl Random for HardwareRng {
+impl Random for EspRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RandomError> {
         self.0.read(dest);
         Ok(())
     }
 }
 
-/// `rand_core` RNG adapter for `embedded-tls`.
-struct TlsRng(Rng);
-
-impl rand_core::RngCore for TlsRng {
+impl rand_core::RngCore for EspRng {
     fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0u8; 4];
-        self.0.read(&mut bytes);
-        u32::from_le_bytes(bytes)
+        self.0.random()
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -154,7 +150,7 @@ impl rand_core::RngCore for TlsRng {
     }
 }
 
-impl rand_core::CryptoRng for TlsRng {}
+impl rand_core::CryptoRng for EspRng {}
 
 /// Placeholder signature type; the example does not use client certificates.
 struct NoSignature;
@@ -167,7 +163,7 @@ impl AsRef<[u8]> for NoSignature {
 
 /// TLS provider that verifies the server chain against ISRG Root X1.
 struct TlsProvider {
-    rng: TlsRng,
+    rng: EspRng,
     verifier: CertVerifier<'static, Aes128GcmSha256, NoClock, TLS_CERT_SIZE>,
 }
 
@@ -356,7 +352,7 @@ impl TcpConnector for EmbassyTcpConnector {
         let mut tls = TlsStream::new(stream, buffers.read, buffers.write);
         let config = TlsConfig::new().with_server_name(host);
         let provider = TlsProvider {
-            rng: TlsRng(Rng::new()),
+            rng: EspRng(Rng::new()),
             verifier: CertVerifier::new(Certificate::X509(CA_CERT)),
         };
         tls.tls.open(TlsContext::new(&config, provider)).await.map_err(NetError::Tls)?;
@@ -600,7 +596,7 @@ async fn main(spawner: Spawner) -> ! {
     let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
 
-    let mut rng = HardwareRng(Rng::new());
+    let mut rng = EspRng(Rng::new());
 
     let Some(ssid) = option_env!("WIFI_SSID") else {
         warn!("WIFI_SSID not set at build time; set WIFI_SSID and WIFI_PASSWORD and rebuild");
@@ -624,8 +620,7 @@ async fn main(spawner: Spawner) -> ! {
         esp_radio::wifi::new(peripherals.WIFI, radio_config).expect("Wi-Fi init failed");
     let wifi_interface = interfaces.station;
 
-    let rng_seed = Rng::new();
-    let seed = (rng_seed.random() as u64) << 32 | rng_seed.random() as u64;
+    let seed = rng.next_u64();
 
     static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
     let (stack, runner) = embassy_net::new(
