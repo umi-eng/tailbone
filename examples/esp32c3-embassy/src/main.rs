@@ -10,42 +10,27 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
+mod net;
+mod platform;
+mod tls;
+
 use alloc::vec::Vec;
 use core::net::IpAddr;
 use core::net::Ipv4Addr;
 use core::net::SocketAddr;
 use embassy_executor::Spawner;
 use embassy_net::Config as NetConfig;
-
-use embassy_net::IpEndpoint;
 use embassy_net::Runner;
-use embassy_net::Stack;
 use embassy_net::StackResources;
-use embassy_net::dns::DnsQueryType;
-use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::PacketMetadata as NetMeta;
 use embassy_net::udp::UdpSocket;
 use embassy_time::Duration as EmbassyDuration;
-use embassy_time::Instant as EmbassyInstant;
 use embassy_time::Timer;
-use embedded_io_async::ErrorKind;
-use embedded_tls::Aes128GcmSha256;
-use embedded_tls::Certificate;
-use embedded_tls::CryptoProvider;
-use embedded_tls::NoClock;
-use embedded_tls::TlsConfig;
-use embedded_tls::TlsConnection;
-use embedded_tls::TlsContext;
-use embedded_tls::TlsError;
-use embedded_tls::TlsVerifier;
-use embedded_tls::pki::CertVerifier;
 use esp_alloc as _;
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::ram;
-use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
 use esp_radio::wifi::Config as WifiConfig;
@@ -65,25 +50,27 @@ use smoltcp::socket::udp::PacketMetadata;
 use static_cell::StaticCell;
 use tailbone_client::Auth;
 use tailbone_client::ClientConfig;
-use tailbone_proto::Clock;
 use tailbone_proto::DiscoPrivate;
 use tailbone_proto::MachinePrivate;
 use tailbone_proto::MachinePublic;
 use tailbone_proto::NodePrivate;
 use tailbone_proto::PeerTable;
-use tailbone_proto::TcpConnector;
-use tailbone_proto::UdpTransport;
 use tailbone_smoltcp::TailboneNode;
 use wg_proto::AllowedIp;
 use wg_proto::Duration as WgDuration;
-use wg_proto::Instant as WgInstant;
 use wg_proto::ManagedSlice;
 use wg_proto::Peer;
-use wg_proto::Random;
-use wg_proto::RandomError;
 use wg_proto::SoftwareCrypto;
-use wg_proto::Tai64n;
 use wg_proto::Tunnel;
+
+use crate::net::EmbassyStream;
+use crate::net::EmbassyTcpConnector;
+use crate::net::EmbassyUdp;
+use crate::net::OUTER_UDP_PORT;
+use crate::platform::EmbassyClock;
+use crate::platform::EspRng;
+use crate::tls::TLS_READ_BUF_SIZE;
+use crate::tls::TLS_WRITE_BUF_SIZE;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -96,14 +83,8 @@ const BUF_SIZE: usize = 1488;
 const REPLAY_WORDS: usize = 4;
 const MAP_BUF_SIZE: usize = 32 * 1024;
 const TCP_BUF_SIZE: usize = 2048;
-const TLS_READ_BUF_SIZE: usize = 8 * 1024;
-const TLS_WRITE_BUF_SIZE: usize = 2 * 1024;
-const TLS_CERT_SIZE: usize = 6144;
-const RAW_BUF_SIZE: usize = TLS_READ_BUF_SIZE + 5;
-const OUTER_UDP_PORT: u16 = 41641;
 const TAILSCALE_CONTROL_KEY: &str =
     "mkey:7d2792f9c98d753d2042471536801949104c247f95eac770f8fb321595e2173b";
-const CA_CERT: &[u8] = include_bytes!("isrg-root-x1.der");
 const HTTP_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nhello from esp32-c3 tailscale!\n";
 
 type Node = TailboneNode<
@@ -118,389 +99,6 @@ type Node = TailboneNode<
     BUF_SIZE,
     REPLAY_WORDS,
 >;
-
-/// ESP32-C3 hardware RNG-backed randomness source for Tailscale and TLS.
-struct EspRng(Rng);
-
-impl Random for EspRng {
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RandomError> {
-        self.0.read(dest);
-        Ok(())
-    }
-}
-
-impl rand_core::RngCore for EspRng {
-    fn next_u32(&mut self) -> u32 {
-        self.0.random()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0u8; 8];
-        self.0.read(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.0.read(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.0.read(dest);
-        Ok(())
-    }
-}
-
-impl rand_core::CryptoRng for EspRng {}
-
-/// TLS provider that verifies the server chain against ISRG Root X1.
-struct TlsProvider {
-    rng: EspRng,
-    verifier: CertVerifier<'static, Aes128GcmSha256, NoClock, TLS_CERT_SIZE>,
-}
-
-impl CryptoProvider for TlsProvider {
-    type CipherSuite = Aes128GcmSha256;
-    type Signature = [u8; 0];
-
-    fn rng(&mut self) -> impl rand_core::CryptoRngCore {
-        &mut self.rng
-    }
-
-    fn verifier(&mut self) -> Result<&mut impl TlsVerifier<Self::CipherSuite>, TlsError> {
-        Ok(&mut self.verifier)
-    }
-}
-
-/// Monotonic clock backed by `embassy-time`.
-struct EmbassyClock;
-
-impl Clock for EmbassyClock {
-    fn now(&self) -> WgInstant {
-        WgInstant::from_millis(EmbassyInstant::now().as_millis())
-    }
-
-    fn tai64n(&self) -> Tai64n {
-        let us = EmbassyInstant::now().as_micros();
-        // Fixed base + uptime. WireGuard peers reject non-increasing timestamps,
-        // so a reboot can delay the next handshake until uptime catches up.
-        // Persist a boot counter or use an RTC for production.
-        Tai64n::from_unix(1_700_000_000 + (us / 1_000_000), ((us % 1_000_000) * 1_000) as u32)
-    }
-
-    async fn sleep(&self, dur: WgDuration) {
-        Timer::after(EmbassyDuration::from_millis(dur.as_millis().max(1))).await;
-    }
-}
-
-#[derive(Debug)]
-enum NetError {
-    Tls(TlsError),
-    Io(ErrorKind),
-}
-
-impl core::fmt::Display for NetError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Tls(e) => write!(f, "TLS error: {e:?}"),
-            Self::Io(k) => write!(f, "{k:?}"),
-        }
-    }
-}
-
-impl core::error::Error for NetError {}
-
-impl embedded_io_async::Error for NetError {
-    fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Tls(_) => ErrorKind::Other,
-            Self::Io(k) => *k,
-        }
-    }
-}
-
-fn to_ip_endpoint(addr: SocketAddr) -> Result<IpEndpoint, NetError> {
-    match addr {
-        SocketAddr::V4(v4) => Ok(v4.into()),
-        SocketAddr::V6(_) => Err(NetError::Io(ErrorKind::AddrNotAvailable)),
-    }
-}
-
-/// Outer UDP transport backed by an `embassy-net` UDP socket.
-struct EmbassyUdp {
-    socket: UdpSocket<'static>,
-    local: SocketAddr,
-}
-
-impl UdpTransport for EmbassyUdp {
-    type Error = NetError;
-
-    async fn send_to(&mut self, buf: &[u8], addr: SocketAddr) -> Result<(), Self::Error> {
-        let ep = to_ip_endpoint(addr)?;
-        let send = async {
-            self.socket.send_to(buf, ep).await.map_err(|_| NetError::Io(ErrorKind::Other))?;
-            self.socket.flush().await;
-            Ok(())
-        };
-        match embassy_time::with_timeout(EmbassyDuration::from_millis(200), send).await {
-            Ok(res) => res,
-            Err(_) => {
-                self.socket.close();
-                let _ = self.socket.bind(OUTER_UDP_PORT);
-                Err(NetError::Io(ErrorKind::Other))
-            }
-        }
-    }
-
-    async fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Self::Error> {
-        let (n, meta) =
-            self.socket.recv_from(buf).await.map_err(|_| NetError::Io(ErrorKind::Other))?;
-        Ok((n, meta.endpoint.into()))
-    }
-
-    fn local_addr(&self) -> Option<SocketAddr> {
-        Some(self.local)
-    }
-}
-
-/// Static buffers for one TLS connection.
-struct TlsBuffers {
-    read: &'static mut [u8],
-    write: &'static mut [u8],
-}
-
-/// Outer TCP connector backed by `embassy-net`.
-///
-/// One socket and one TLS buffer pair cover the control connection. DERP is
-/// disabled in this example, and the control plane key is provided directly so
-/// the `/key` fetch is skipped.
-struct EmbassyTcpConnector {
-    stack: Stack<'static>,
-    socket: Option<TcpSocket<'static>>,
-    tls_buffers: Option<TlsBuffers>,
-}
-
-impl TcpConnector for EmbassyTcpConnector {
-    type Stream = EmbassyStream;
-    type Error = NetError;
-
-    async fn connect(
-        &mut self,
-        host: &str,
-        port: u16,
-        tls: bool,
-    ) -> Result<Self::Stream, Self::Error> {
-        let addrs = self
-            .stack
-            .dns_query(host, DnsQueryType::A)
-            .await
-            .map_err(|_| NetError::Io(ErrorKind::AddrNotAvailable))?;
-        let ip = *addrs.first().ok_or(NetError::Io(ErrorKind::AddrNotAvailable))?;
-        let mut socket = self.socket.take().ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
-        socket.set_timeout(Some(EmbassyDuration::from_secs(10)));
-        socket
-            .connect(IpEndpoint::new(ip, port))
-            .await
-            .map_err(|_| NetError::Io(ErrorKind::ConnectionRefused))?;
-        socket.set_timeout(None);
-        socket.set_keep_alive(Some(EmbassyDuration::from_secs(30)));
-        let stream = EmbassyTcpStream { socket };
-        if !tls {
-            return Ok(EmbassyStream::Plain(stream));
-        }
-        let buffers = self.tls_buffers.take().ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
-        let mut tls = TlsStream::new(stream, buffers.read, buffers.write);
-        let config = TlsConfig::new().with_server_name(host);
-        let provider = TlsProvider {
-            rng: EspRng(Rng::new()),
-            verifier: CertVerifier::new(Certificate::X509(CA_CERT)),
-        };
-        tls.tls.open(TlsContext::new(&config, provider)).await.map_err(NetError::Tls)?;
-        Ok(EmbassyStream::Tls(Box::new(tls)))
-    }
-}
-
-/// `embedded-io-async` stream backed by an `embassy-net` TCP socket.
-struct EmbassyTcpStream {
-    socket: TcpSocket<'static>,
-}
-
-impl embedded_io_async::ErrorType for EmbassyTcpStream {
-    type Error = NetError;
-}
-
-impl embedded_io_async::Read for EmbassyTcpStream {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.socket.read(buf).await.map_err(|_| NetError::Io(ErrorKind::ConnectionReset))
-    }
-}
-
-impl embedded_io_async::Write for EmbassyTcpStream {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.socket.write(buf).await.map_err(|_| NetError::Io(ErrorKind::ConnectionReset))
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.socket.flush().await.map_err(|_| NetError::Io(ErrorKind::ConnectionReset))
-    }
-}
-
-/// Buffered raw TLS bytes read from the TCP socket.
-struct RawBuffer {
-    buf: [u8; RAW_BUF_SIZE],
-    pos: usize,
-    len: usize,
-    /// End offset of the TLS record currently being handed to `TlsConnection`,
-    /// or 0 when `pos` is at a record boundary.
-    record_end: usize,
-}
-
-impl RawBuffer {
-    fn new() -> Self {
-        Self { buf: [0u8; RAW_BUF_SIZE], pos: 0, len: 0, record_end: 0 }
-    }
-
-    fn record_len(&self) -> usize {
-        u16::from_be_bytes([self.buf[self.pos + 3], self.buf[self.pos + 4]]) as usize
-    }
-
-    fn has_complete_record(&self) -> bool {
-        self.pos + 5 <= self.len && self.pos + 5 + self.record_len() <= self.len
-    }
-
-    fn compact(&mut self) {
-        let unread = self.len - self.pos;
-        self.buf.copy_within(self.pos..self.len, 0);
-        self.pos = 0;
-        self.len = unread;
-    }
-}
-
-/// TCP transport that hands `TlsConnection` one complete TLS record at a time.
-///
-/// `embedded-tls` is not cancel-safe while reading a record, so a record is
-/// only handed over once it is fully buffered; serving it then never awaits.
-struct PrefetchTcpStream {
-    tcp: EmbassyTcpStream,
-    raw: RawBuffer,
-}
-
-impl embedded_io_async::ErrorType for PrefetchTcpStream {
-    type Error = NetError;
-}
-
-impl embedded_io_async::Read for PrefetchTcpStream {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.raw.record_end == 0 {
-            while !self.raw.has_complete_record() {
-                self.raw.compact();
-                if self.raw.len == self.raw.buf.len() {
-                    return Err(NetError::Tls(TlsError::InsufficientSpace));
-                }
-                let n = self.tcp.read(&mut self.raw.buf[self.raw.len..]).await?;
-                if n == 0 {
-                    return Ok(0);
-                }
-                self.raw.len += n;
-            }
-            self.raw.record_end = self.raw.pos + 5 + self.raw.record_len();
-        }
-        let n = (self.raw.record_end - self.raw.pos).min(buf.len());
-        buf[..n].copy_from_slice(&self.raw.buf[self.raw.pos..self.raw.pos + n]);
-        self.raw.pos += n;
-        if self.raw.pos == self.raw.record_end {
-            self.raw.record_end = 0;
-        }
-        Ok(n)
-    }
-}
-
-impl embedded_io_async::Write for PrefetchTcpStream {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.tcp.write(buf).await
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.tcp.flush().await
-    }
-}
-
-/// Cancel-safe TLS stream.
-struct TlsStream {
-    tls: TlsConnection<'static, PrefetchTcpStream, Aes128GcmSha256>,
-}
-
-impl TlsStream {
-    fn new(
-        tcp: EmbassyTcpStream,
-        read_buf: &'static mut [u8],
-        write_buf: &'static mut [u8],
-    ) -> Self {
-        let transport = PrefetchTcpStream { tcp, raw: RawBuffer::new() };
-        Self { tls: TlsConnection::new(transport, read_buf, write_buf) }
-    }
-}
-
-impl embedded_io_async::ErrorType for TlsStream {
-    type Error = NetError;
-}
-
-impl embedded_io_async::Read for TlsStream {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut rb = self.tls.read_buffered().await.map_err(NetError::Tls)?;
-        Ok(rb.pop_into(buf))
-    }
-}
-
-impl embedded_io_async::Write for TlsStream {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.tls.write(buf).await.map_err(NetError::Tls)
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.tls.flush().await.map_err(NetError::Tls)
-    }
-}
-
-/// Stream returned by `EmbassyTcpConnector`: plaintext or TLS.
-enum EmbassyStream {
-    Plain(EmbassyTcpStream),
-    Tls(Box<TlsStream>),
-}
-
-impl embedded_io_async::ErrorType for EmbassyStream {
-    type Error = NetError;
-}
-
-impl embedded_io_async::Read for EmbassyStream {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        match self {
-            Self::Plain(stream) => stream.read(buf).await,
-            Self::Tls(stream) => stream.read(buf).await,
-        }
-    }
-}
-
-impl embedded_io_async::Write for EmbassyStream {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        match self {
-            Self::Plain(stream) => stream.write(buf).await,
-            Self::Tls(stream) => stream.write(buf).await,
-        }
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        match self {
-            Self::Plain(stream) => stream.flush().await,
-            Self::Tls(stream) => stream.flush().await,
-        }
-    }
-}
 
 #[embassy_executor::task]
 async fn wifi_connection(mut controller: WifiController<'static>) {
@@ -534,7 +132,7 @@ async fn main(spawner: Spawner) -> ! {
     let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
 
-    let mut rng = EspRng(Rng::new());
+    let mut rng = EspRng::new();
 
     let ssid = option_env!("WIFI_SSID").expect("WIFI_SSID must be set at build time");
     let password = option_env!("WIFI_PASSWORD").unwrap_or("");
@@ -582,28 +180,20 @@ async fn main(spawner: Spawner) -> ! {
         UDP_TX_BUF.init([0u8; 2048]),
     );
     outer_udp.bind(OUTER_UDP_PORT).expect("bind outer UDP");
-    let mut udp = EmbassyUdp {
-        socket: outer_udp,
-        local: SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT),
-    };
+    let mut udp = EmbassyUdp::new(outer_udp, SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT));
 
     // TCP socket and TLS record buffers for the control connection.
     static TCP_RX: StaticCell<[u8; TCP_BUF_SIZE]> = StaticCell::new();
     static TCP_TX: StaticCell<[u8; TCP_BUF_SIZE]> = StaticCell::new();
     static TLS_READ: StaticCell<[u8; TLS_READ_BUF_SIZE]> = StaticCell::new();
     static TLS_WRITE: StaticCell<[u8; TLS_WRITE_BUF_SIZE]> = StaticCell::new();
-    let mut connector = EmbassyTcpConnector {
+    let mut connector = EmbassyTcpConnector::new(
         stack,
-        socket: Some(TcpSocket::new(
-            stack,
-            TCP_RX.init([0u8; TCP_BUF_SIZE]),
-            TCP_TX.init([0u8; TCP_BUF_SIZE]),
-        )),
-        tls_buffers: Some(TlsBuffers {
-            read: TLS_READ.init([0u8; TLS_READ_BUF_SIZE]),
-            write: TLS_WRITE.init([0u8; TLS_WRITE_BUF_SIZE]),
-        }),
-    };
+        TCP_RX.init([0u8; TCP_BUF_SIZE]),
+        TCP_TX.init([0u8; TCP_BUF_SIZE]),
+        TLS_READ.init([0u8; TLS_READ_BUF_SIZE]),
+        TLS_WRITE.init([0u8; TLS_WRITE_BUF_SIZE]),
+    );
 
     let control_url = option_env!("CONTROL_URL").unwrap_or("https://controlplane.tailscale.com");
     let auth_key = option_env!("PREAUTH_KEY").expect("PREAUTH_KEY must be set at build time");
