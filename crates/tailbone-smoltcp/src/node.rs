@@ -358,6 +358,12 @@ impl<
 
         // Connect to home/first DERP region if enabled.
         if cfg.allow_derp {
+            // The DERP connect future embeds the TLS handshake future (~29 KiB on
+            // constrained targets); box it so it does not inflate the connect
+            // future when DERP is compiled in but unused.
+            #[cfg(feature = "alloc")]
+            Box::pin(node.ensure_derp_connected(connector, &mut crypto, rng, cfg)).await;
+            #[cfg(not(feature = "alloc"))]
             node.ensure_derp_connected(connector, &mut crypto, rng, cfg).await;
         }
 
