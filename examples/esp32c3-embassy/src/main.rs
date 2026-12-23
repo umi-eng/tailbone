@@ -11,6 +11,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::net::IpAddr;
 use core::net::Ipv4Addr;
 use core::net::SocketAddr;
@@ -52,12 +53,10 @@ use esp_radio::wifi::ControllerConfig;
 use esp_radio::wifi::Interface as WifiInterface;
 use esp_radio::wifi::WifiController;
 use esp_radio::wifi::sta::StationConfig;
-use log::error;
 use log::info;
 use log::warn;
 use rand_core::RngCore;
 use smoltcp::iface::SocketSet;
-use smoltcp::iface::SocketStorage;
 use smoltcp::socket::tcp as smol_tcp;
 use smoltcp::socket::tcp::SocketBuffer as TcpBuffer;
 use smoltcp::socket::udp as smol_udp;
@@ -105,6 +104,7 @@ const OUTER_UDP_PORT: u16 = 41641;
 const TAILSCALE_CONTROL_KEY: &str =
     "mkey:7d2792f9c98d753d2042471536801949104c247f95eac770f8fb321595e2173b";
 const CA_CERT: &[u8] = include_bytes!("isrg-root-x1.der");
+const HTTP_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nhello from esp32-c3 tailscale!\n";
 
 type Node = TailboneNode<
     'static,
@@ -536,12 +536,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut rng = EspRng(Rng::new());
 
-    let Some(ssid) = option_env!("WIFI_SSID") else {
-        warn!("WIFI_SSID not set at build time; set WIFI_SSID and WIFI_PASSWORD and rebuild");
-        loop {
-            Timer::after(EmbassyDuration::from_secs(1)).await;
-        }
-    };
+    let ssid = option_env!("WIFI_SSID").expect("WIFI_SSID must be set at build time");
     let password = option_env!("WIFI_PASSWORD").unwrap_or("");
     let station_config = WifiConfig::Station(
         StationConfig::default().with_ssid(ssid).with_password(password.into()),
@@ -570,12 +565,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(net_task(runner).unwrap());
 
     stack.wait_config_up().await;
-    let Some(net_cfg) = stack.config_v4() else {
-        error!("No IPv4 configuration after DHCP");
-        loop {
-            Timer::after(EmbassyDuration::from_secs(1)).await;
-        }
-    };
+    let net_cfg = stack.config_v4().expect("no IPv4 configuration after DHCP");
     let local_ip = net_cfg.address.address();
     info!("Wi-Fi IPv4: {}", local_ip);
 
@@ -615,12 +605,9 @@ async fn main(spawner: Spawner) -> ! {
         }),
     };
 
-    let control_url = option_env!("CONTROL_URL").unwrap_or("http://192.168.1.100:8080");
-    let auth_key = option_env!("PREAUTH_KEY").unwrap_or("");
+    let control_url = option_env!("CONTROL_URL").unwrap_or("https://controlplane.tailscale.com");
+    let auth_key = option_env!("PREAUTH_KEY").expect("PREAUTH_KEY must be set at build time");
     let hostname = option_env!("HOSTNAME").unwrap_or("esp32c3");
-    if auth_key.is_empty() {
-        warn!("PREAUTH_KEY not set at build time; registration will fail");
-    }
 
     let mut crypto = SoftwareCrypto;
     let machine_key = MachinePrivate::generate(&mut rng);
@@ -667,7 +654,7 @@ async fn main(spawner: Spawner) -> ! {
     // Build the node in a heap allocation: TailboneNode is ~17 KiB, and keeping
     // it inline in the connect future and its return value makes the main
     // task's DRAM-backed stack overflow during the TLS handshake.
-    let mut node = match Node::connect_boxed(
+    let mut node = Node::connect_boxed(
         &mut connector,
         &mut udp,
         &clock,
@@ -679,15 +666,7 @@ async fn main(spawner: Spawner) -> ! {
         ManagedSlice::Borrowed(&mut map_buf[..]),
     )
     .await
-    {
-        Ok(node) => node,
-        Err(e) => {
-            error!("Tailbone connect failed: {:?}", e);
-            loop {
-                Timer::after(EmbassyDuration::from_secs(1)).await;
-            }
-        }
-    };
+    .expect("connect to control plane");
 
     info!(
         "Connected as {}: ip={:?}, peers={}",
@@ -713,8 +692,7 @@ async fn main(spawner: Spawner) -> ! {
         smol_tcp::Socket::new(TcpBuffer::new(&mut tcp_rx[..]), TcpBuffer::new(&mut tcp_tx[..]));
     inner_tcp.listen(80).unwrap();
 
-    let mut sock_storage = [SocketStorage::EMPTY; 2];
-    let mut sockets = SocketSet::new(&mut sock_storage[..]);
+    let mut sockets = SocketSet::new(Vec::new());
     let udp_handle = sockets.add(inner_udp);
     let tcp_handle = sockets.add(inner_tcp);
 
@@ -725,29 +703,20 @@ async fn main(spawner: Spawner) -> ! {
 
     loop {
         // UDP echo server on the Tailscale IP :7777.
-        {
-            let sock = sockets.get_mut::<smol_udp::Socket>(udp_handle);
-            if let Ok((data, meta)) = sock.recv() {
-                let len = data.len().min(echo_scratch.len());
-                echo_scratch[..len].copy_from_slice(&data[..len]);
-                let _ = sock.send_slice(&echo_scratch[..len], meta.endpoint);
-            }
+        let sock = sockets.get_mut::<smol_udp::Socket>(udp_handle);
+        if let Ok((data, meta)) = sock.recv() {
+            let len = data.len().min(echo_scratch.len());
+            echo_scratch[..len].copy_from_slice(&data[..len]);
+            let _ = sock.send_slice(&echo_scratch[..len], meta.endpoint);
         }
 
         // Minimal HTTP server on the Tailscale IP :80.
-        {
-            let sock = sockets.get_mut::<smol_tcp::Socket>(tcp_handle);
-            if sock.can_recv() {
-                if let Ok(n) = sock.recv_slice(&mut http_req_buf)
-                    && n > 0
-                {
-                    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nhello from esp32-c3 tailscale!\n";
-                    let _ = sock.send_slice(resp);
-                    sock.close();
-                }
-            } else if matches!(sock.state(), smol_tcp::State::Closed | smol_tcp::State::TimeWait) {
-                let _ = sock.listen(80);
-            }
+        let sock = sockets.get_mut::<smol_tcp::Socket>(tcp_handle);
+        if sock.can_recv() && sock.recv_slice(&mut http_req_buf).is_ok_and(|n| n > 0) {
+            let _ = sock.send_slice(HTTP_RESPONSE);
+            sock.close();
+        } else if matches!(sock.state(), smol_tcp::State::Closed | smol_tcp::State::TimeWait) {
+            let _ = sock.listen(80);
         }
 
         node.step(&mut sockets, &mut udp, &clock, &mut rng, WgDuration::from_millis(20)).await;
