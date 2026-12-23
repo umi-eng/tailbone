@@ -142,10 +142,11 @@ async fn main(spawner: Spawner) -> ! {
 
     let radio_config = ControllerConfig::default()
         .with_initial_config(station_config)
-        // Leave room in the heap for the boxed Tailscale node and TLS buffers.
+        // Keep the WiFi dynamic buffers small so the boxed connect future and
+        // TLS handshake have heap headroom.
         .with_static_rx_buf_num(6)
-        .with_dynamic_rx_buf_num(8)
-        .with_dynamic_tx_buf_num(8);
+        .with_dynamic_rx_buf_num(4)
+        .with_dynamic_tx_buf_num(4);
     let (controller, interfaces) =
         esp_radio::wifi::new(peripherals.WIFI, radio_config).expect("Wi-Fi init failed");
     let wifi_interface = interfaces.station;
