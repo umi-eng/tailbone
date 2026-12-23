@@ -350,7 +350,10 @@ mod tests {
         assert_eq!(u.peers.len(), 1);
         assert_eq!(u.peers[0].id, 2);
         assert_eq!(u.peers[0].home_derp, 999);
-        assert_eq!(u.peers[0].endpoints[0], "192.168.1.20:41641".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            u.peers[0].endpoints[0].to_socket_addr(),
+            "192.168.1.20:41641".parse::<SocketAddr>().unwrap()
+        );
         let dm = u.derp_map.unwrap();
         assert_eq!(dm.regions.len(), 1);
         assert_eq!(dm.regions[0].region_id, 999);

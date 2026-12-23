@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod control;
 pub mod derp;
 pub mod disco;
+pub mod endpoint;
 pub mod h2;
 pub mod json;
 pub mod key;
@@ -17,6 +18,7 @@ pub mod netmap;
 pub mod noise;
 pub mod stun;
 
+pub use endpoint::Endpoint;
 pub use key::DiscoPrivate;
 pub use key::DiscoPublic;
 pub use key::MachinePrivate;
