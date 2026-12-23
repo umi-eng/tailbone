@@ -171,6 +171,28 @@ pub struct ControlClient<S: TcpStream, C: Crypto> {
 impl<S: TcpStream, C: Crypto> ControlClient<S, C> {
     pub async fn connect<Conn>(
         connector: &mut Conn,
+        crypto: C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+    ) -> Result<Self, ControlClientError<Conn::Error, S::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+    {
+        // The connect future is large (~29 KiB on constrained targets, dominated
+        // by the TLS handshake future). Box it when `alloc` is available so it
+        // does not inflate every future that awaits a connection.
+        #[cfg(feature = "alloc")]
+        {
+            alloc::boxed::Box::pin(Self::connect_inner::<Conn>(connector, crypto, rng, cfg)).await
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            Self::connect_inner::<Conn>(connector, crypto, rng, cfg).await
+        }
+    }
+
+    async fn connect_inner<Conn>(
+        connector: &mut Conn,
         mut crypto: C,
         rng: &mut impl Random,
         cfg: &ClientConfig<'_>,
