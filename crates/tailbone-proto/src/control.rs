@@ -4,19 +4,13 @@ use crate::json::JsonWriter;
 use crate::key::DiscoPublic;
 use crate::key::MachinePublic;
 use crate::key::NodePublic;
-use crate::netmap::DerpMap;
-use crate::netmap::DerpNode;
-use crate::netmap::DerpRegion;
+use crate::map_stream::CollectSink;
+use crate::map_stream::MapStreamParser;
 use crate::netmap::MapUpdate;
-use crate::netmap::PeerInfo;
-use crate::netmap::PeerPatch;
-use crate::netmap::SelfNode;
 use core::fmt::Write as _;
 use core::net::IpAddr;
-use core::net::Ipv4Addr;
 use core::net::SocketAddr;
 use heapless::String;
-use heapless::Vec;
 use wg_proto::AllowedIp;
 
 pub const DEFAULT_CAPABILITY_VERSION: u16 = 130;
@@ -218,354 +212,11 @@ pub fn parse_map_response<
 >(
     json: &[u8],
 ) -> Result<MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>, ControlError> {
-    let mut r = JsonReader::new(json);
-    r.expect_object()?;
-    let mut first = true;
-    let mut out = MapUpdate::default();
-
-    while let Some(k) = r.next_object_key(&mut first)? {
-        match k {
-            "KeepAlive" => {
-                if !r.is_null() {
-                    out.keep_alive = r.read_bool()?;
-                }
-            }
-            "Node" => {
-                if !r.is_null() {
-                    out.self_node = Some(parse_self_node(&mut r)?);
-                }
-            }
-            "Peers" => {
-                if !r.is_null() {
-                    out.has_full_peers = true;
-                    parse_peer_array(&mut r, &mut out.peers)?;
-                }
-            }
-            "PeersChanged" => {
-                if !r.is_null() {
-                    parse_peer_array(&mut r, &mut out.peers_changed)?;
-                }
-            }
-            "PeersRemoved" => {
-                if !r.is_null() {
-                    r.expect_array()?;
-                    let mut af = true;
-                    while r.next_array_elem(&mut af)? {
-                        let id = r.read_u64()?;
-                        let _ = out.peers_removed.push(id);
-                    }
-                }
-            }
-            "PeersChangedPatch" => {
-                if !r.is_null() {
-                    r.expect_array()?;
-                    let mut af = true;
-                    while r.next_array_elem(&mut af)? {
-                        if let Some(patch) = parse_peer_patch(&mut r)? {
-                            let _ = out.peers_changed_patch.push(patch);
-                        }
-                    }
-                }
-            }
-            "DERPMap" => {
-                if !r.is_null() {
-                    out.derp_map = Some(parse_derp_map(&mut r)?);
-                }
-            }
-            _ => r.skip_value()?,
-        }
-    }
-    Ok(out)
-}
-
-fn parse_self_node(r: &mut JsonReader<'_>) -> Result<SelfNode, ControlError> {
-    r.expect_object()?;
-    let mut first = true;
-    let mut node = SelfNode::default();
-    while let Some(k) = r.next_object_key(&mut first)? {
-        match k {
-            "ID" => node.id = r.read_u64()?,
-            "Addresses" => {
-                if !r.is_null() {
-                    r.expect_array()?;
-                    let mut af = true;
-                    while r.next_array_elem(&mut af)? {
-                        let s = r.raw_string()?;
-                        if let Some(cidr) = parse_cidr(s) {
-                            let _ = node.addresses.push(cidr);
-                        }
-                    }
-                }
-            }
-            "HomeDERP" => {
-                if !r.is_null() {
-                    node.home_derp = r.read_u64()? as u16;
-                }
-            }
-            "DERP" => {
-                if !r.is_null() {
-                    let s = r.raw_string()?;
-                    if node.home_derp == 0
-                        && let Some(reg) = parse_legacy_derp_region(s)
-                    {
-                        node.home_derp = reg;
-                    }
-                }
-            }
-            _ => r.skip_value()?,
-        }
-    }
-    Ok(node)
-}
-
-fn parse_peer_array<const MAX_PEERS: usize, const MAX_IPS: usize, const MAX_EPS: usize>(
-    r: &mut JsonReader<'_>,
-    out: &mut Vec<PeerInfo<MAX_IPS, MAX_EPS>, MAX_PEERS>,
-) -> Result<(), ControlError> {
-    r.expect_array()?;
-    let mut af = true;
-    while r.next_array_elem(&mut af)? {
-        let p = parse_peer_node(r)?;
-        let _ = out.push(p);
-    }
-    Ok(())
-}
-
-fn parse_peer_node<const MAX_IPS: usize, const MAX_EPS: usize>(
-    r: &mut JsonReader<'_>,
-) -> Result<PeerInfo<MAX_IPS, MAX_EPS>, ControlError> {
-    r.expect_object()?;
-    let mut first = true;
-    let mut peer = PeerInfo::default();
-    let mut has_explicit_allowed = false;
-    while let Some(k) = r.next_object_key(&mut first)? {
-        match k {
-            "ID" => peer.id = r.read_u64()?,
-            "Key" => {
-                if !r.is_null() {
-                    let s = r.raw_string()?;
-                    if let Ok(nk) = NodePublic::parse_str(s) {
-                        peer.key = nk;
-                    }
-                }
-            }
-            "DiscoKey" => {
-                if !r.is_null() {
-                    let s = r.raw_string()?;
-                    if let Ok(dk) = DiscoPublic::parse_str(s) {
-                        peer.disco_key = Some(dk);
-                    }
-                }
-            }
-            "AllowedIPs" => {
-                if !r.is_null() {
-                    if !has_explicit_allowed {
-                        peer.allowed_ips.clear();
-                        has_explicit_allowed = true;
-                    }
-                    r.expect_array()?;
-                    let mut af = true;
-                    while r.next_array_elem(&mut af)? {
-                        let s = r.raw_string()?;
-                        if let Some(cidr) = parse_cidr(s) {
-                            let _ = peer.allowed_ips.push(cidr);
-                        }
-                    }
-                }
-            }
-            "Addresses" => {
-                if !r.is_null() {
-                    r.expect_array()?;
-                    let mut af = true;
-                    while r.next_array_elem(&mut af)? {
-                        let s = r.raw_string()?;
-                        if !has_explicit_allowed && let Some(cidr) = parse_cidr(s) {
-                            let _ = peer.allowed_ips.push(cidr);
-                        }
-                    }
-                }
-            }
-            "Endpoints" => {
-                if !r.is_null() {
-                    r.expect_array()?;
-                    let mut af = true;
-                    while r.next_array_elem(&mut af)? {
-                        let s = r.raw_string()?;
-                        if let Ok(ep) = s.parse::<SocketAddr>() {
-                            let _ = peer.endpoints.push(ep);
-                        }
-                    }
-                }
-            }
-            "HomeDERP" => {
-                if !r.is_null() {
-                    peer.home_derp = r.read_u64()? as u16;
-                }
-            }
-            "DERP" => {
-                if !r.is_null() {
-                    let s = r.raw_string()?;
-                    if peer.home_derp == 0
-                        && let Some(reg) = parse_legacy_derp_region(s)
-                    {
-                        peer.home_derp = reg;
-                    }
-                }
-            }
-            _ => r.skip_value()?,
-        }
-    }
-    Ok(peer)
-}
-
-fn parse_peer_patch<const MAX_EPS: usize>(
-    r: &mut JsonReader<'_>,
-) -> Result<Option<PeerPatch<MAX_EPS>>, ControlError> {
-    if r.is_null() {
-        return Ok(None);
-    }
-    r.expect_object()?;
-    let mut first = true;
-    let mut patch = PeerPatch::default();
-    while let Some(k) = r.next_object_key(&mut first)? {
-        match k {
-            "NodeID" => patch.node_id = r.read_u64()?,
-            "DERPRegion" => {
-                if !r.is_null() {
-                    patch.derp_region = Some(r.read_u64()? as u16);
-                }
-            }
-            "Endpoints" => {
-                if !r.is_null() {
-                    r.expect_array()?;
-                    let mut eps = Vec::new();
-                    let mut af = true;
-                    while r.next_array_elem(&mut af)? {
-                        let s = r.raw_string()?;
-                        if let Ok(ep) = s.parse::<SocketAddr>() {
-                            let _ = eps.push(ep);
-                        }
-                    }
-                    patch.endpoints = Some(eps);
-                }
-            }
-            "DiscoKey" => {
-                if !r.is_null() {
-                    let s = r.raw_string()?;
-                    if let Ok(dk) = DiscoPublic::parse_str(s) {
-                        patch.disco_key = Some(dk);
-                    }
-                }
-            }
-            _ => r.skip_value()?,
-        }
-    }
-    Ok(Some(patch))
-}
-
-fn parse_derp_map<const MAX_REGIONS: usize>(
-    r: &mut JsonReader<'_>,
-) -> Result<DerpMap<MAX_REGIONS>, ControlError> {
-    r.expect_object()?;
-    let mut first = true;
-    let mut map = DerpMap::default();
-    while let Some(k) = r.next_object_key(&mut first)? {
-        if k == "Regions" && !r.is_null() {
-            r.expect_object()?;
-            let mut rf = true;
-            while let Some(reg_key) = r.next_object_key(&mut rf)? {
-                if r.is_null() {
-                    continue;
-                }
-                let fallback_id = reg_key.parse::<u16>().unwrap_or(0);
-                let mut reg = parse_derp_region(r)?;
-                if reg.region_id == 0 {
-                    reg.region_id = fallback_id;
-                }
-                if reg.region_id != 0 {
-                    let _ = map.regions.push(reg);
-                }
-            }
-        } else {
-            r.skip_value()?;
-        }
-    }
-    Ok(map)
-}
-
-fn parse_derp_region(r: &mut JsonReader<'_>) -> Result<DerpRegion, ControlError> {
-    r.expect_object()?;
-    let mut first = true;
-    let mut reg = DerpRegion::default();
-    let mut has_node = false;
-    while let Some(k) = r.next_object_key(&mut first)? {
-        match k {
-            "RegionID" => reg.region_id = r.read_u64()? as u16,
-            "Nodes" => {
-                if !r.is_null() {
-                    r.expect_array()?;
-                    let mut nf = true;
-                    while r.next_array_elem(&mut nf)? {
-                        let node = parse_derp_node(r)?;
-                        if !has_node || (reg.node.stun_only && !node.stun_only) {
-                            reg.node = node;
-                            has_node = true;
-                        }
-                    }
-                }
-            }
-            _ => r.skip_value()?,
-        }
-    }
-    Ok(reg)
-}
-
-fn parse_derp_node(r: &mut JsonReader<'_>) -> Result<DerpNode, ControlError> {
-    r.expect_object()?;
-    let mut first = true;
-    let mut node = DerpNode::default();
-    while let Some(k) = r.next_object_key(&mut first)? {
-        match k {
-            "HostName" => {
-                if !r.is_null() {
-                    node.host_name = r.read_string()?;
-                }
-            }
-            "IPv4" => {
-                if !r.is_null() {
-                    let s = r.raw_string()?;
-                    node.ipv4 = s.parse::<Ipv4Addr>().ok();
-                }
-            }
-            "DERPPort" => {
-                if !r.is_null() {
-                    node.derp_port = r.read_u64()? as u16;
-                }
-            }
-            "STUNPort" => {
-                if !r.is_null() {
-                    node.stun_port = r.read_i64()? as i32;
-                }
-            }
-            "STUNOnly" => {
-                if !r.is_null() {
-                    node.stun_only = r.read_bool()?;
-                }
-            }
-            "InsecureForTests" => {
-                if !r.is_null() {
-                    node.insecure_for_tests = r.read_bool()?;
-                }
-            }
-            "CanPort80" => {
-                if !r.is_null() {
-                    node.can_port_80 = r.read_bool()?;
-                }
-            }
-            _ => r.skip_value()?,
-        }
-    }
-    Ok(node)
+    let mut parser = MapStreamParser::<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>::new();
+    let mut sink = CollectSink::<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>::default();
+    parser.feed(json, &mut sink);
+    parser.finish_frame()?;
+    Ok(sink.update)
 }
 
 pub fn parse_cidr(s: &str) -> Option<AllowedIp> {
@@ -577,7 +228,7 @@ pub fn parse_cidr(s: &str) -> Option<AllowedIp> {
     }
 }
 
-fn parse_legacy_derp_region(s: &str) -> Option<u16> {
+pub(crate) fn parse_legacy_derp_region(s: &str) -> Option<u16> {
     let (_, port_str) = s.rsplit_once(':')?;
     port_str.parse::<u16>().ok()
 }
@@ -693,7 +344,7 @@ mod tests {
         let u = parse_map_response::<8, 4, 4, 4>(json).unwrap();
         let self_node = u.self_node.unwrap();
         assert_eq!(self_node.id, 1);
-        assert_eq!(self_node.ipv4(), Some(Ipv4Addr::new(100, 64, 0, 1)));
+        assert_eq!(self_node.ipv4(), Some(core::net::Ipv4Addr::new(100, 64, 0, 1)));
         assert_eq!(self_node.home_derp, 999);
         assert!(u.has_full_peers);
         assert_eq!(u.peers.len(), 1);
