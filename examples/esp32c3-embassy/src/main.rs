@@ -28,6 +28,7 @@ use embassy_net::udp::UdpSocket;
 use embassy_time::Duration as EmbassyDuration;
 use embassy_time::Instant as EmbassyInstant;
 use embassy_time::Timer;
+use embedded_io_async::ErrorKind;
 use embedded_tls::Aes128GcmSha256;
 use embedded_tls::Certificate;
 use embedded_tls::CryptoProvider;
@@ -192,25 +193,17 @@ impl Clock for EmbassyClock {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum NetError {
-    NoFreeSocket,
-    Dns,
-    NoAddress,
-    TcpConnect,
-    ConnectionReset,
-    UdpSend,
-    UdpRecv,
     Tls(TlsError),
-    NeedMoreData,
-    UnsupportedAddress,
+    Io(ErrorKind),
 }
 
 impl core::fmt::Display for NetError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Tls(e) => write!(f, "TLS error: {e}"),
-            _ => core::fmt::Debug::fmt(self, f),
+            Self::Tls(e) => write!(f, "TLS error: {e:?}"),
+            Self::Io(k) => write!(f, "{k:?}"),
         }
     }
 }
@@ -218,15 +211,10 @@ impl core::fmt::Display for NetError {
 impl core::error::Error for NetError {}
 
 impl embedded_io_async::Error for NetError {
-    fn kind(&self) -> embedded_io_async::ErrorKind {
+    fn kind(&self) -> ErrorKind {
         match self {
-            Self::NoFreeSocket => embedded_io_async::ErrorKind::OutOfMemory,
-            Self::Dns | Self::NoAddress => embedded_io_async::ErrorKind::AddrNotAvailable,
-            Self::TcpConnect => embedded_io_async::ErrorKind::ConnectionRefused,
-            Self::ConnectionReset => embedded_io_async::ErrorKind::ConnectionReset,
-            Self::UdpSend | Self::UdpRecv => embedded_io_async::ErrorKind::Other,
-            Self::Tls(_) | Self::NeedMoreData => embedded_io_async::ErrorKind::Other,
-            Self::UnsupportedAddress => embedded_io_async::ErrorKind::AddrNotAvailable,
+            Self::Tls(_) => ErrorKind::Other,
+            Self::Io(k) => *k,
         }
     }
 }
@@ -234,7 +222,7 @@ impl embedded_io_async::Error for NetError {
 fn to_ip_endpoint(addr: SocketAddr) -> Result<IpEndpoint, NetError> {
     match addr {
         SocketAddr::V4(v4) => Ok(IpEndpoint::new(IpAddress::Ipv4(*v4.ip()), v4.port())),
-        SocketAddr::V6(_) => Err(NetError::UnsupportedAddress),
+        SocketAddr::V6(_) => Err(NetError::Io(ErrorKind::AddrNotAvailable)),
     }
 }
 
@@ -259,7 +247,7 @@ impl UdpTransport for EmbassyUdp {
         let res = match embassy_time::with_timeout(
             EmbassyDuration::from_millis(200),
             async {
-                self.socket.send_to(buf, ep).await.map_err(|_| NetError::UdpSend)?;
+                self.socket.send_to(buf, ep).await.map_err(|_| NetError::Io(ErrorKind::Other))?;
                 self.socket.flush().await;
                 Ok::<(), NetError>(())
             },
@@ -274,7 +262,7 @@ impl UdpTransport for EmbassyUdp {
                 if self.socket.bind(OUTER_UDP_PORT).is_err() {
                     debug!("failed to rebind outer UDP socket");
                 }
-                Err(NetError::UdpSend)
+                Err(NetError::Io(ErrorKind::Other))
             }
         };
         if let Err(e) = &res {
@@ -284,7 +272,8 @@ impl UdpTransport for EmbassyUdp {
     }
 
     async fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Self::Error> {
-        let (n, meta) = self.socket.recv_from(buf).await.map_err(|_| NetError::UdpRecv)?;
+        let (n, meta) =
+            self.socket.recv_from(buf).await.map_err(|_| NetError::Io(ErrorKind::Other))?;
         let src = from_ip_endpoint(meta.endpoint);
         debug!("outer UDP RX {} bytes from {}", n, src);
         Ok((n, src))
@@ -314,8 +303,12 @@ struct EmbassyTcpConnector {
 
 impl EmbassyTcpConnector {
     async fn resolve(&self, host: &str) -> Result<IpAddress, NetError> {
-        let addrs = self.stack.dns_query(host, DnsQueryType::A).await.map_err(|_| NetError::Dns)?;
-        addrs.first().copied().ok_or(NetError::NoAddress)
+        let addrs = self
+            .stack
+            .dns_query(host, DnsQueryType::A)
+            .await
+            .map_err(|_| NetError::Io(ErrorKind::AddrNotAvailable))?;
+        addrs.first().copied().ok_or(NetError::Io(ErrorKind::AddrNotAvailable))
     }
 }
 
@@ -330,16 +323,19 @@ impl TcpConnector for EmbassyTcpConnector {
         tls: bool,
     ) -> Result<Self::Stream, Self::Error> {
         let ip = self.resolve(host).await?;
-        let mut socket = self.socket.take().ok_or(NetError::NoFreeSocket)?;
+        let mut socket = self.socket.take().ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
         socket.set_timeout(Some(EmbassyDuration::from_secs(10)));
-        socket.connect(IpEndpoint::new(ip, port)).await.map_err(|_| NetError::TcpConnect)?;
+        socket
+            .connect(IpEndpoint::new(ip, port))
+            .await
+            .map_err(|_| NetError::Io(ErrorKind::ConnectionRefused))?;
         socket.set_timeout(None);
         socket.set_keep_alive(Some(EmbassyDuration::from_secs(30)));
         let stream = EmbassyTcpStream { socket };
         if !tls {
             return Ok(EmbassyStream::Plain(stream));
         }
-        let buffers = self.tls_buffers.take().ok_or(NetError::NoFreeSocket)?;
+        let buffers = self.tls_buffers.take().ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
         let mut tls = TlsStream::new(stream, buffers.read, buffers.write);
         let config = TlsConfig::new().with_server_name(host);
         let provider = TlsProvider {
@@ -362,17 +358,17 @@ impl embedded_io_async::ErrorType for EmbassyTcpStream {
 
 impl embedded_io_async::Read for EmbassyTcpStream {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.socket.read(buf).await.map_err(|_| NetError::ConnectionReset)
+        self.socket.read(buf).await.map_err(|_| NetError::Io(ErrorKind::ConnectionReset))
     }
 }
 
 impl embedded_io_async::Write for EmbassyTcpStream {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.socket.write(buf).await.map_err(|_| NetError::ConnectionReset)
+        self.socket.write(buf).await.map_err(|_| NetError::Io(ErrorKind::ConnectionReset))
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.socket.flush().await.map_err(|_| NetError::ConnectionReset)
+        self.socket.flush().await.map_err(|_| NetError::Io(ErrorKind::ConnectionReset))
     }
 }
 
