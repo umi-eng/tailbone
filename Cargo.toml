@@ -6,6 +6,7 @@ members = [
   "crates/tailbone-smoltcp",
   "examples/std-smoltcp",
 ]
+exclude = ["examples/esp32c3-embassy"]
 
 [workspace.package]
 edition = "2024"

@@ -1,9 +1,13 @@
+#[cfg(feature = "alloc")]
+use alloc::boxed::Box;
 use core::net::IpAddr;
 use core::net::SocketAddr;
 use embassy_futures::select::Either;
 use embassy_futures::select::Either3;
 use embassy_futures::select::select;
 use embassy_futures::select::select3;
+use log::debug;
+use log::warn;
 use managed::ManagedSlice;
 use smoltcp::iface::Config as IfaceConfig;
 use smoltcp::iface::Interface;
@@ -50,6 +54,17 @@ use wg_smoltcp::IngestResult;
 use wg_smoltcp::WgDevice;
 use wg_smoltcp::to_smoltcp_instant;
 
+fn wg_packet_kind(pkt: &[u8]) -> &'static str {
+    match pkt.first() {
+        Some(&1) => "wg-handshake-init",
+        Some(&2) => "wg-handshake-resp",
+        Some(&3) => "wg-cookie-reply",
+        Some(&4) => "wg-data",
+        Some(_) => "wg-unknown",
+        None => "empty",
+    }
+}
+
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum NodeError<CE, SE, UE> {
@@ -63,6 +78,60 @@ pub enum NodeError<CE, SE, UE> {
 impl<CE, SE, UE> From<ControlClientError<CE, SE>> for NodeError<CE, SE, UE> {
     fn from(e: ControlClientError<CE, SE>) -> Self {
         Self::Control(e)
+    }
+}
+
+/// Storage abstraction so the connect logic can construct the node either
+/// inline (`connect`) or on the heap (`connect_boxed`).
+trait NodeStorage: core::ops::DerefMut + Sized {
+    fn from_node(node: Self::Target) -> Self;
+}
+
+struct InlineNode<T>(T);
+
+impl<T> core::ops::Deref for InlineNode<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for InlineNode<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> NodeStorage for InlineNode<T> {
+    fn from_node(node: T) -> Self {
+        Self(node)
+    }
+}
+
+#[cfg(feature = "alloc")]
+struct BoxedNode<T>(Box<T>);
+
+#[cfg(feature = "alloc")]
+impl<T> core::ops::Deref for BoxedNode<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T> core::ops::DerefMut for BoxedNode<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T> NodeStorage for BoxedNode<T> {
+    fn from_node(node: T) -> Self {
+        Self(Box::new(node))
     }
 }
 
@@ -121,7 +190,7 @@ impl<
         connector: &mut Conn,
         udp: &mut U,
         clock: &Clk,
-        mut crypto: C,
+        crypto: C,
         rng: &mut impl Random,
         cfg: &ClientConfig<'_>,
         tunnel: Tunnel<'a, C, REPLAY_WORDS>,
@@ -132,6 +201,59 @@ impl<
         Conn: TcpConnector<Stream = S>,
         U: UdpTransport,
         Clk: Clock,
+    {
+        Self::connect_inner::<InlineNode<Self>, Conn, U, Clk>(
+            connector, udp, clock, crypto, rng, cfg, tunnel, peers, map_buf,
+        )
+        .await
+        .map(|node| node.0)
+    }
+
+    /// Boxed variant of [`Self::connect`] for constrained targets: the node is
+    /// constructed on the heap instead of being stored inline in the returned
+    /// future and value.
+    #[cfg(feature = "alloc")]
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub async fn connect_boxed<Conn, U, Clk>(
+        connector: &mut Conn,
+        udp: &mut U,
+        clock: &Clk,
+        crypto: C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+        tunnel: Tunnel<'a, C, REPLAY_WORDS>,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+        map_buf: ManagedSlice<'a, u8>,
+    ) -> Result<Box<Self>, NodeError<Conn::Error, S::Error, U::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+        U: UdpTransport,
+        Clk: Clock,
+    {
+        Self::connect_inner::<BoxedNode<Self>, Conn, U, Clk>(
+            connector, udp, clock, crypto, rng, cfg, tunnel, peers, map_buf,
+        )
+        .await
+        .map(|node| node.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_inner<N, Conn, U, Clk>(
+        connector: &mut Conn,
+        udp: &mut U,
+        clock: &Clk,
+        mut crypto: C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+        tunnel: Tunnel<'a, C, REPLAY_WORDS>,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+        map_buf: ManagedSlice<'a, u8>,
+    ) -> Result<N, NodeError<Conn::Error, S::Error, U::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+        U: UdpTransport,
+        Clk: Clock,
+        N: NodeStorage<Target = Self>,
     {
         let url = ControlUrl::parse(cfg.control_url)
             .ok_or(NodeError::Control(ControlClientError::InvalidUrl))?;
@@ -179,7 +301,7 @@ impl<
         let mut os = heapless::String::new();
         let _ = os.push_str(cfg.os);
 
-        let mut node = Self {
+        let mut node = N::from_node(Self {
             wg,
             iface,
             peers,
@@ -201,21 +323,37 @@ impl<
             capability_version: cfg.capability_version,
             hostname,
             os,
-        };
+        });
 
         // Wait for the initial netmap containing our Tailscale IP + DERPMap + peers.
         loop {
-            let update: MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS> = node
-                .control
-                .next_map_update::<Conn::Error, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
-                    &mut node.map_buf,
-                )
-                .await?;
+            let update: MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS> = {
+                let node = &mut *node;
+                node.control
+                    .next_map_update::<Conn::Error, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
+                        &mut node.map_buf,
+                    )
+                    .await?
+            };
             let got_self = update.self_node.is_some();
             node.apply_map_update(&update);
             if got_self || !node.self_node.addresses.is_empty() {
                 break;
             }
+        }
+
+        // Explicitly publish our direct endpoints. The initial streaming map
+        // request includes them, but some control servers only apply endpoint
+        // updates from a non-streaming map request.
+        if cfg.allow_direct {
+            let node = &mut *node;
+            let endpoints = node.router.self_endpoints.clone();
+            let preferred_derp = node.preferred_derp;
+            let res = node
+                .control
+                .send_endpoint_update::<Conn::Error>(cfg, &mut crypto, &endpoints, preferred_derp)
+                .await;
+            debug!("initial endpoint update: {:?}", res);
         }
 
         // Connect to home/first DERP region if enabled.
@@ -310,6 +448,24 @@ impl<
         &mut self,
         update: &MapUpdate<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
     ) {
+        debug!(
+            "map update: self={:?} full_peers={} peers={} changed={} removed={} patches={}",
+            update.self_node,
+            update.has_full_peers,
+            update.peers.len(),
+            update.peers_changed.len(),
+            update.peers_removed.len(),
+            update.peers_changed_patch.len(),
+        );
+        for p in update.peers.iter().chain(update.peers_changed.iter()) {
+            debug!(
+                "map peer id={} allowed_ips={:?} endpoints={:?} disco_key={}",
+                p.id,
+                p.allowed_ips,
+                p.endpoints,
+                p.disco_key.is_some()
+            );
+        }
         if let Some(ref sn) = update.self_node {
             self.self_node = sn.clone();
             self.apply_self_addresses();
@@ -405,17 +561,23 @@ impl<
                 Either3::First(Ok((n, src))) => {
                     self.handle_udp_packet(n, src, sockets, udp, clock, rng).await;
                 }
-                Either3::First(Err(_)) => {}
+                Either3::First(Err(e)) => {
+                    debug!("outer UDP recv error: {:?}", e);
+                }
                 Either3::Second(Ok(ev)) => {
                     self.handle_derp_event(ev, sockets, udp, clock, rng).await;
                 }
-                Either3::Second(Err(_)) => {
+                Either3::Second(Err(e)) => {
+                    debug!("DERP recv error: {:?}", e);
                     self.derp = None;
                 }
                 Either3::Third(Either::First(Ok(update))) => {
                     self.apply_map_update(&update);
                 }
-                Either3::Third(Either::First(Err(_))) => {}
+                Either3::Third(Either::First(Err(e))) => {
+                    warn!("control map update error: {:?}", e);
+                    clock.sleep(Duration::from_secs(1)).await;
+                }
                 Either3::Third(Either::Second(())) => {}
             }
         } else {
@@ -428,11 +590,16 @@ impl<
                 Either3::First(Ok((n, src))) => {
                     self.handle_udp_packet(n, src, sockets, udp, clock, rng).await;
                 }
-                Either3::First(Err(_)) => {}
+                Either3::First(Err(e)) => {
+                    debug!("outer UDP recv error: {:?}", e);
+                }
                 Either3::Second(Ok(update)) => {
                     self.apply_map_update(&update);
                 }
-                Either3::Second(Err(_)) => {}
+                Either3::Second(Err(e)) => {
+                    warn!("control map update error: {:?}", e);
+                    clock.sleep(Duration::from_secs(1)).await;
+                }
                 Either3::Third(()) => {}
             }
         }
@@ -453,6 +620,7 @@ impl<
             let mut progressed = false;
 
             if let Some((peer_idx, pkt)) = self.wg.take_tx() {
+                debug!("WG TX peer={} len={}", peer_idx, pkt.len());
                 let mut copy = [0u8; 2048];
                 let len = pkt.len().min(copy.len());
                 copy[..len].copy_from_slice(&pkt[..len]);
@@ -461,15 +629,20 @@ impl<
             }
 
             if let Some(peer_idx) = self.wg.take_handshake_needed() {
+                debug!("WG handshake needed for peer={}", peer_idx);
                 let mut init_buf = [0u8; HANDSHAKE_INIT_SIZE];
-                if let Ok(len) = self.wg.tunnel_mut().initiate_handshake(
+                match self.wg.tunnel_mut().initiate_handshake(
                     peer_idx,
                     now,
                     clock.tai64n(),
                     rng,
                     &mut init_buf,
                 ) {
-                    self.send_to_peer(peer_idx, &init_buf[..len], udp, now, rng).await;
+                    Ok(len) => {
+                        debug!("WG handshake init peer={} len={}", peer_idx, len);
+                        self.send_to_peer(peer_idx, &init_buf[..len], udp, now, rng).await;
+                    }
+                    Err(e) => debug!("WG handshake init peer={} failed: {:?}", peer_idx, e),
                 }
                 progressed = true;
             }
@@ -480,10 +653,13 @@ impl<
         }
 
         let mut timer_buf = [0u8; HANDSHAKE_INIT_SIZE];
-        if let Ok(Some((peer_idx, len))) =
-            self.wg.poll_timers(now, clock.tai64n(), rng, &mut timer_buf)
-        {
-            self.send_to_peer(peer_idx, &timer_buf[..len], udp, now, rng).await;
+        match self.wg.poll_timers(now, clock.tai64n(), rng, &mut timer_buf) {
+            Ok(Some((peer_idx, len))) => {
+                debug!("WG timer packet peer={} len={}", peer_idx, len);
+                self.send_to_peer(peer_idx, &timer_buf[..len], udp, now, rng).await;
+            }
+            Ok(None) => {}
+            Err(e) => debug!("WG poll_timers failed: {:?}", e),
         }
     }
 
@@ -495,41 +671,70 @@ impl<
         now: wg_proto::Instant,
         rng: &mut impl Random,
     ) {
-        let Some(path) = self.router.select_path(&self.peers, peer_idx, now) else {
-            return;
-        };
-        match path {
-            SendPath::Udp(ep) => {
-                let _ = udp.send_to(pkt, ep).await;
+        match self.router.select_path(&self.peers, peer_idx, now) {
+            Some(SendPath::Udp(ep)) => {
+                let res = udp.send_to(pkt, ep).await;
+                debug!("WG TX peer={} len={} via UDP {} -> {:?}", peer_idx, pkt.len(), ep, res);
+                if res.is_err() {
+                    self.remove_peer_endpoint(peer_idx, ep);
+                }
             }
-            SendPath::Derp(dst_key) => {
+            Some(SendPath::Derp(dst_key)) => {
+                debug!("WG TX peer={} len={} via DERP", peer_idx, pkt.len());
                 if let Some(derp) = self.derp.as_mut() {
                     let _ = derp.send_packet::<()>(&dst_key, pkt).await;
                 }
-                // Trigger DISCO hole-punching in parallel to upgrade to direct UDP when allowed.
-                if self.router.should_probe_direct(&self.peers, peer_idx, now) {
-                    let mut cmm_buf = [0u8; 256];
-                    let mut ping_buf = [0u8; 160];
-                    if let Some((key, cmm_len, targets, ping_len)) = self.router.build_direct_probe(
-                        &mut self.peers,
-                        peer_idx,
-                        now,
-                        rng,
-                        &mut cmm_buf,
-                        &mut ping_buf,
-                    ) {
-                        if cmm_len > 0
-                            && let Some(derp) = self.derp.as_mut()
-                        {
-                            let _ = derp.send_packet::<()>(&key, &cmm_buf[..cmm_len]).await;
-                        }
-                        if ping_len > 0 {
-                            for ep in targets {
-                                let _ = udp.send_to(&ping_buf[..ping_len], ep).await;
-                            }
+            }
+            None => debug!("WG TX peer={} len={} has no path", peer_idx, pkt.len()),
+        }
+
+        // Probe all advertised endpoints with DISCO whenever direct is allowed and
+        // we do not yet have an active direct path. This must also run when DERP is
+        // disabled, otherwise we only ever try `peer.endpoints.first()`.
+        if self.router.should_probe_direct(&self.peers, peer_idx, now) {
+            let mut cmm_buf = [0u8; 256];
+            let mut ping_buf = [0u8; 160];
+            if let Some((key, cmm_len, targets, ping_len)) = self.router.build_direct_probe(
+                &mut self.peers,
+                peer_idx,
+                now,
+                rng,
+                &mut cmm_buf,
+                &mut ping_buf,
+            ) {
+                debug!(
+                    "DISCO probe peer={} targets={:?} cmm_len={} ping_len={}",
+                    peer_idx, targets, cmm_len, ping_len
+                );
+                if cmm_len > 0
+                    && let Some(derp) = self.derp.as_mut()
+                {
+                    let _ = derp.send_packet::<()>(&key, &cmm_buf[..cmm_len]).await;
+                }
+                if ping_len > 0 {
+                    for ep in targets {
+                        let res = udp.send_to(&ping_buf[..ping_len], ep).await;
+                        debug!("DISCO ping peer={} to {} -> {:?}", peer_idx, ep, res);
+                        if res.is_err() {
+                            self.remove_peer_endpoint(peer_idx, ep);
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn remove_peer_endpoint(&mut self, peer_idx: usize, ep: SocketAddr) {
+        let Some(peer) = self.peers.get_mut(peer_idx) else {
+            return;
+        };
+        let mut i = 0;
+        while i < peer.endpoints.len() {
+            if peer.endpoints[i] == ep {
+                peer.endpoints.remove(i);
+                debug!("removed unreachable endpoint {} from peer={}", ep, peer_idx);
+            } else {
+                i += 1;
             }
         }
     }
@@ -545,9 +750,19 @@ impl<
     ) {
         let now = clock.now();
         let pkt = &self.udp_rx_buf[..len];
+        let kind = if stun::is_stun_packet(pkt) {
+            "stun"
+        } else if disco::looks_like_disco(pkt) {
+            "disco"
+        } else {
+            wg_packet_kind(pkt)
+        };
+        debug!("outer UDP RX {} bytes from {} ({})", len, src, kind);
 
         if stun::is_stun_packet(pkt) {
-            if self.router.handle_stun(pkt).is_some() {
+            let handled = self.router.handle_stun(pkt).is_some();
+            debug!("STUN from {} handled={}", src, handled);
+            if handled {
                 self.push_endpoint_update().await;
             }
             return;
@@ -555,10 +770,12 @@ impl<
 
         if disco::looks_like_disco(pkt) {
             let mut reply = [0u8; 160];
-            if let Some(rlen) =
-                self.router.handle_udp_disco(&mut self.peers, pkt, src, now, rng, &mut reply)
-            {
-                let _ = udp.send_to(&reply[..rlen], src).await;
+            let rlen =
+                self.router.handle_udp_disco(&mut self.peers, pkt, src, now, rng, &mut reply);
+            debug!("DISCO from {} reply_len={:?}", src, rlen);
+            if let Some(rlen) = rlen {
+                let res = udp.send_to(&reply[..rlen], src).await;
+                debug!("DISCO reply to {} len={} -> {:?}", src, rlen, res);
             }
             return;
         }
@@ -567,34 +784,39 @@ impl<
         let src_bytes = encode_src_addr(src, &mut addr_buf);
         let mut reply_buf = [0u8; HANDSHAKE_RESP_SIZE];
         let res = self.wg.ingest_udp(pkt, src_bytes, now, rng, &mut reply_buf);
-        if let Ok(ing) = res {
-            match ing {
-                IngestResult::SendReply { peer_idx, len: rlen } => {
-                    if let Some(idx) = peer_idx
-                        && self.router.allow_direct
-                        && let Some(p) = self.peers.get_mut(idx)
-                    {
-                        p.note_direct(src, now);
+        match res {
+            Ok(ing) => {
+                debug!("WG ingest from {} -> {:?}", src, ing);
+                match ing {
+                    IngestResult::SendReply { peer_idx, len: rlen } => {
+                        if let Some(idx) = peer_idx
+                            && self.router.allow_direct
+                            && let Some(p) = self.peers.get_mut(idx)
+                        {
+                            p.note_direct(src, now);
+                        }
+                        let res = udp.send_to(&reply_buf[..rlen], src).await;
+                        debug!("WG reply to {} len={} -> {:?}", src, rlen, res);
                     }
-                    let _ = udp.send_to(&reply_buf[..rlen], src).await;
-                }
-                IngestResult::PacketReady { peer_idx } => {
-                    if self.router.allow_direct
-                        && let Some(p) = self.peers.get_mut(peer_idx)
-                    {
-                        p.note_direct(src, now);
+                    IngestResult::PacketReady { peer_idx } => {
+                        if self.router.allow_direct
+                            && let Some(p) = self.peers.get_mut(peer_idx)
+                        {
+                            p.note_direct(src, now);
+                        }
+                        self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
                     }
-                    self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
-                }
-                IngestResult::Keepalive { peer_idx } => {
-                    if self.router.allow_direct
-                        && let Some(p) = self.peers.get_mut(peer_idx)
-                    {
-                        p.note_direct(src, now);
+                    IngestResult::Keepalive { peer_idx } => {
+                        if self.router.allow_direct
+                            && let Some(p) = self.peers.get_mut(peer_idx)
+                        {
+                            p.note_direct(src, now);
+                        }
                     }
+                    IngestResult::Done => {}
                 }
-                IngestResult::Done => {}
             }
+            Err(e) => debug!("WG ingest from {} failed: {:?}", src, e),
         }
     }
 
@@ -611,6 +833,7 @@ impl<
         };
         let now = clock.now();
         let pkt = &self.derp_rx_buf[..len];
+        debug!("DERP RX {} bytes", len);
 
         if disco::looks_like_disco(pkt) {
             let mut ping_buf = [0u8; 160];
@@ -626,20 +849,24 @@ impl<
 
         let mut reply_buf = [0u8; HANDSHAKE_RESP_SIZE];
         let res = self.wg.ingest_udp(pkt, src.as_bytes(), now, rng, &mut reply_buf);
-        if let Ok(ing) = res {
-            match ing {
-                IngestResult::SendReply { peer_idx, len: rlen } => {
-                    if let Some(idx) = peer_idx {
-                        self.send_to_peer(idx, &reply_buf[..rlen], udp, now, rng).await;
-                    } else if let Some(derp) = self.derp.as_mut() {
-                        let _ = derp.send_packet::<()>(&src, &reply_buf[..rlen]).await;
+        match res {
+            Ok(ing) => {
+                debug!("DERP WG ingest -> {:?}", ing);
+                match ing {
+                    IngestResult::SendReply { peer_idx, len: rlen } => {
+                        if let Some(idx) = peer_idx {
+                            self.send_to_peer(idx, &reply_buf[..rlen], udp, now, rng).await;
+                        } else if let Some(derp) = self.derp.as_mut() {
+                            let _ = derp.send_packet::<()>(&src, &reply_buf[..rlen]).await;
+                        }
                     }
+                    IngestResult::PacketReady { .. } => {
+                        self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
+                    }
+                    IngestResult::Keepalive { .. } | IngestResult::Done => {}
                 }
-                IngestResult::PacketReady { .. } => {
-                    self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
-                }
-                IngestResult::Keepalive { .. } | IngestResult::Done => {}
             }
+            Err(e) => debug!("DERP WG ingest failed: {:?}", e),
         }
     }
 

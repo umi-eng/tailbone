@@ -1,3 +1,5 @@
 /target
 Cargo.lock
+!examples/esp32c3-embassy/Cargo.lock
+examples/esp32c3-embassy/target/
 examples/std-smoltcp/headscale/data/
