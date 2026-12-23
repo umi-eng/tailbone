@@ -11,9 +11,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
-use core::cell::Cell;
-use core::cell::RefCell;
 use core::net::IpAddr;
 use core::net::Ipv4Addr;
 use core::net::SocketAddr;
@@ -363,7 +360,6 @@ impl TcpConnector for EmbassyTcpConnector {
             verifier: CertVerifier::new(Certificate::X509(CA_CERT)),
         };
         tls.tls.open(TlsContext::new(&config, provider)).await.map_err(NetError::Tls)?;
-        tls.handshake_done.set(true);
         Ok(EmbassyStream::Tls(Box::new(tls)))
     }
 }
@@ -398,76 +394,87 @@ struct RawBuffer {
     buf: [u8; RAW_BUF_SIZE],
     pos: usize,
     len: usize,
-    /// End offset of a TLS record currently being handed to `TlsConnection`,
+    /// End offset of the TLS record currently being handed to `TlsConnection`,
     /// or 0 when `pos` is at a record boundary.
     record_end: usize,
 }
 
-/// TCP transport that serves buffered raw TLS bytes before reading the socket.
+impl RawBuffer {
+    fn new() -> Self {
+        Self { buf: [0u8; RAW_BUF_SIZE], pos: 0, len: 0, record_end: 0 }
+    }
+
+    fn record_len(&self) -> usize {
+        u16::from_be_bytes([self.buf[self.pos + 3], self.buf[self.pos + 4]]) as usize
+    }
+
+    fn has_complete_record(&self) -> bool {
+        self.pos + 5 <= self.len && self.pos + 5 + self.record_len() <= self.len
+    }
+
+    fn compact(&mut self) {
+        let unread = self.len - self.pos;
+        self.buf.copy_within(self.pos..self.len, 0);
+        self.pos = 0;
+        self.len = unread;
+    }
+}
+
+/// TCP transport that hands `TlsConnection` one complete TLS record at a time.
+///
+/// `embedded-tls` is not cancel-safe while reading a record, so a record is
+/// only handed over once it is fully buffered; serving it then never awaits.
 struct PrefetchTcpStream {
-    tcp: Rc<RefCell<EmbassyTcpStream>>,
-    raw: Rc<RefCell<RawBuffer>>,
-    handshake_done: Rc<Cell<bool>>,
+    tcp: EmbassyTcpStream,
+    raw: RawBuffer,
 }
 
 impl embedded_io_async::ErrorType for PrefetchTcpStream {
     type Error = NetError;
 }
 
-// The TLS connection and the outer stream are used sequentially on one task,
-// so holding the shared TCP borrow across an await cannot conflict.
-#[allow(clippy::await_holding_refcell_ref)]
 impl embedded_io_async::Read for PrefetchTcpStream {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        {
-            let mut raw = self.raw.borrow_mut();
-            if raw.pos < raw.len {
-                // Only check for a complete record at record boundaries. Once a
-                // record has been started, its remaining bytes are handed over
-                // as-is even though `pos` is inside the record.
-                if raw.record_end == 0 {
-                    if !has_complete_record(&raw) {
-                        return Err(NetError::NeedMoreData);
-                    }
-                    raw.record_end = raw.pos + 5 + record_len(&raw);
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.raw.record_end == 0 {
+            while !self.raw.has_complete_record() {
+                self.raw.compact();
+                if self.raw.len == self.raw.buf.len() {
+                    return Err(NetError::Tls(TlsError::InsufficientSpace));
                 }
-                let n = (raw.record_end - raw.pos).min(buf.len());
-                buf[..n].copy_from_slice(&raw.buf[raw.pos..raw.pos + n]);
-                raw.pos += n;
-                if raw.pos == raw.record_end {
-                    raw.record_end = 0;
+                let n = self.tcp.read(&mut self.raw.buf[self.raw.len..]).await?;
+                if n == 0 {
+                    return Ok(0);
                 }
-                return Ok(n);
+                self.raw.len += n;
             }
+            self.raw.record_end = self.raw.pos + 5 + self.raw.record_len();
         }
-        if self.handshake_done.get() {
-            return Err(NetError::NeedMoreData);
+        let n = (self.raw.record_end - self.raw.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.raw.buf[self.raw.pos..self.raw.pos + n]);
+        self.raw.pos += n;
+        if self.raw.pos == self.raw.record_end {
+            self.raw.record_end = 0;
         }
-        self.tcp.borrow_mut().read(buf).await
+        Ok(n)
     }
 }
 
-#[allow(clippy::await_holding_refcell_ref)]
 impl embedded_io_async::Write for PrefetchTcpStream {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.tcp.borrow_mut().write(buf).await
+        self.tcp.write(buf).await
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.tcp.borrow_mut().flush().await
+        self.tcp.flush().await
     }
 }
 
 /// Cancel-safe TLS stream.
-///
-/// `embedded-tls` is not cancel-safe while reading a record, so this wrapper
-/// buffers complete TLS records before letting `TlsConnection` consume them.
 struct TlsStream {
     tls: TlsConnection<'static, PrefetchTcpStream, Aes128GcmSha256>,
-    tcp: Rc<RefCell<EmbassyTcpStream>>,
-    raw: Rc<RefCell<RawBuffer>>,
-    handshake_done: Rc<Cell<bool>>,
-    has_buffered_plaintext: bool,
 }
 
 impl TlsStream {
@@ -476,99 +483,22 @@ impl TlsStream {
         read_buf: &'static mut [u8],
         write_buf: &'static mut [u8],
     ) -> Self {
-        let tcp = Rc::new(RefCell::new(tcp));
-        let raw = Rc::new(RefCell::new(RawBuffer {
-            buf: [0u8; RAW_BUF_SIZE],
-            pos: 0,
-            len: 0,
-            record_end: 0,
-        }));
-        let handshake_done = Rc::new(Cell::new(false));
-        let transport = PrefetchTcpStream {
-            tcp: tcp.clone(),
-            raw: raw.clone(),
-            handshake_done: handshake_done.clone(),
-        };
-        let tls = TlsConnection::new(transport, read_buf, write_buf);
-        Self { tls, tcp, raw, handshake_done, has_buffered_plaintext: false }
+        let transport = PrefetchTcpStream { tcp, raw: RawBuffer::new() };
+        Self { tls: TlsConnection::new(transport, read_buf, write_buf) }
     }
-}
-
-fn record_len(raw: &RawBuffer) -> usize {
-    u16::from_be_bytes([raw.buf[raw.pos + 3], raw.buf[raw.pos + 4]]) as usize
-}
-
-fn has_complete_record(raw: &RawBuffer) -> bool {
-    if raw.pos + 5 > raw.len {
-        return false;
-    }
-    raw.pos + 5 + record_len(raw) <= raw.len
-}
-
-fn has_pending_record(raw: &RawBuffer) -> bool {
-    raw.record_end != 0 || has_complete_record(raw)
 }
 
 impl embedded_io_async::ErrorType for TlsStream {
     type Error = NetError;
 }
 
-#[allow(clippy::await_holding_refcell_ref)]
 impl embedded_io_async::Read for TlsStream {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         if buf.is_empty() {
             return Ok(0);
         }
-        loop {
-            if !self.has_buffered_plaintext && !has_pending_record(&self.raw.borrow()) {
-                let (start, space) = {
-                    let mut raw = self.raw.borrow_mut();
-                    if raw.len == raw.buf.len() {
-                        let pos = raw.pos;
-                        let len = raw.len;
-                        let unread = len - pos;
-                        raw.buf.copy_within(pos..len, 0);
-                        raw.pos = 0;
-                        raw.len = unread;
-                        raw.record_end = 0;
-                        if raw.len == raw.buf.len() {
-                            return Err(NetError::Tls(TlsError::InsufficientSpace));
-                        }
-                    }
-                    (raw.len, raw.buf.len() - raw.len)
-                };
-                let mut tmp = [0u8; 512];
-                let read_len = space.min(tmp.len());
-                let n = {
-                    let mut tcp = self.tcp.borrow_mut();
-                    tcp.read(&mut tmp[..read_len]).await?
-                };
-                if n == 0 {
-                    return Ok(0);
-                }
-                let mut raw = self.raw.borrow_mut();
-                raw.buf[start..start + n].copy_from_slice(&tmp[..n]);
-                raw.len += n;
-                continue;
-            }
-            match self.tls.read_buffered().await {
-                Ok(mut rb) => {
-                    let available = rb.len();
-                    let n = rb.pop_into(buf);
-                    drop(rb);
-                    self.has_buffered_plaintext = available > n;
-                    return Ok(n);
-                }
-                Err(TlsError::Io(embedded_io_async::ErrorKind::Other))
-                    if !has_pending_record(&self.raw.borrow()) =>
-                {
-                    // `TlsConnection` consumed a non-application record and needs
-                    // another complete record; fill the buffer and retry.
-                    continue;
-                }
-                Err(e) => return Err(NetError::Tls(e)),
-            }
-        }
+        let mut rb = self.tls.read_buffered().await.map_err(NetError::Tls)?;
+        Ok(rb.pop_into(buf))
     }
 }
 
