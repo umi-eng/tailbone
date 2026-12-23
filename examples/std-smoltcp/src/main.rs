@@ -103,7 +103,6 @@ async fn main(_spawner: Spawner) {
         &cfg,
         tunnel,
         peers,
-        ManagedSlice::Owned(vec![0u8; 32 * 1024]),
     )
     .await
     {
