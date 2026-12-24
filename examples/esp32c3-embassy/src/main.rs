@@ -32,6 +32,7 @@ use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::ram;
+use esp_hal::rng::TrngSource;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
 use esp_radio::wifi::Config as WifiConfig;
@@ -150,6 +151,11 @@ async fn main(spawner: Spawner) -> ! {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     let sw_int = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg0.timer0, sw_int.software_interrupt0);
+
+    // Enable the SAR ADC entropy source so the hardware RNG is a true TRNG
+    // for the lifetime of the program, independent of radio power state. The
+    // guard occupies ADC1 and must outlive every `EspRng` instance.
+    let _trng_source = TrngSource::new(peripherals.RNG, peripherals.ADC1);
 
     let mut rng = EspRng::new();
 

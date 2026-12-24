@@ -25,13 +25,14 @@ use tailbone_proto::MachinePrivate;
 use tailbone_proto::NodePrivate;
 use tailbone_proto::PeerTable;
 use tailbone_smoltcp::StdClock;
-use tailbone_smoltcp::StdRng;
 use tailbone_smoltcp::StdTcpConnector;
 use tailbone_smoltcp::StdTcpStream;
 use tailbone_smoltcp::StdUdpTransport;
 use tailbone_smoltcp::TailboneNode;
 use wg_proto::Duration as WgDuration;
 use wg_proto::ManagedSlice;
+use wg_proto::Random;
+use wg_proto::RandomError;
 use wg_proto::SoftwareCrypto;
 use wg_proto::Tunnel;
 
@@ -228,6 +229,32 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 
 type TestNode = TailboneNode<'static, StdTcpStream, SoftwareCrypto, 8, 4, 8, 8>;
 
+/// Deterministic xorshift64* generator for tests only.
+///
+/// Production code must use `tailbone_smoltcp::StdRng`, which is backed by the
+/// OS CSPRNG. This is intentionally local to the test suite so it cannot be
+/// mistaken for a secure randomness source.
+struct TestRng(u64);
+
+impl TestRng {
+    fn from_seed(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+}
+
+impl Random for TestRng {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RandomError> {
+        for chunk in dest.chunks_mut(8) {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            let val = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+            chunk.copy_from_slice(&val[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
 async fn spawn_node(
     control_url: &str,
     preauth_key: &str,
@@ -236,8 +263,8 @@ async fn spawn_node(
     allow_direct: bool,
     allow_derp: bool,
     advertise_local_udp: bool,
-) -> (Box<TestNode>, StdUdpTransport, StdClock, StdRng) {
-    let mut rng = StdRng::from_seed(seed);
+) -> (Box<TestNode>, StdUdpTransport, StdClock, TestRng) {
+    let mut rng = TestRng::from_seed(seed);
     let mut crypto = SoftwareCrypto;
     let machine_key = MachinePrivate::generate(&mut rng);
     let node_key = NodePrivate::generate(&mut rng);

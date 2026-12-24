@@ -2407,6 +2407,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tailbone-json"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.4",
+]
+
+[[package]]
 name = "tailbone-proto"
 version = "0.1.0"
 dependencies = [
@@ -2415,6 +2422,7 @@ dependencies = [
  "managed",
  "poly1305",
  "subtle",
+ "tailbone-json",
  "wg-proto",
  "zeroize",
 ]

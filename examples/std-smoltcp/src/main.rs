@@ -68,7 +68,7 @@ async fn main(_spawner: Spawner) {
         None => bad_arg("ping_ip:port", s),
     });
 
-    let mut rng = StdRng::from_time();
+    let mut rng = StdRng::new();
     let mut crypto = SoftwareCrypto;
     let machine_key = MachinePrivate::generate(&mut rng);
     let node_key = NodePrivate::generate(&mut rng);

@@ -70,6 +70,9 @@ RX from <esp_tailscale_ip>:7777: "ping from tailbone"
 
 ## Notes
 
+- Keys and nonces come from the ESP32-C3 true random number generator: the
+  example enables the SAR ADC entropy source (`TrngSource`) and wraps the
+  resulting `Trng`, so output is true random independent of radio state.
 - The outer UDP socket is bound to `:41641` and the ESP32-C3 advertises its
   Wi-Fi IP as a direct endpoint. DERP is disabled because the embedded TLS
   verifier does not handle the DERP server's extra self-signed certificate.

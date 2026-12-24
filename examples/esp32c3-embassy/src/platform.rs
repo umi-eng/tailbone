@@ -1,7 +1,7 @@
 use embassy_time::Duration as EmbassyDuration;
 use embassy_time::Instant as EmbassyInstant;
 use embassy_time::Timer;
-use esp_hal::rng::Rng;
+use esp_hal::rng::Trng;
 use tailbone_proto::Clock;
 use wg_proto::Duration as WgDuration;
 use wg_proto::Instant as WgInstant;
@@ -9,12 +9,20 @@ use wg_proto::Random;
 use wg_proto::RandomError;
 use wg_proto::Tai64n;
 
-/// ESP32-C3 hardware RNG-backed randomness source for Tailscale and TLS.
-pub(crate) struct EspRng(Rng);
+/// ESP32-C3 true random number generator for Tailscale and TLS.
+///
+/// Backed by the hardware RNG with the SAR ADC entropy source enabled, which
+/// makes its output true random even when the radio is off. Bare
+/// `esp_hal::rng::Rng` is documented as only pseudo-random unless an RF
+/// subsystem or an ADC entropy source is active.
+///
+/// Requires a live [`esp_hal::rng::TrngSource`]; `main` keeps one alive for the
+/// lifetime of the program.
+pub(crate) struct EspRng(Trng);
 
 impl EspRng {
     pub(crate) fn new() -> Self {
-        Self(Rng::new())
+        Self(Trng::try_new().expect("TrngSource must be enabled before creating EspRng"))
     }
 }
 
