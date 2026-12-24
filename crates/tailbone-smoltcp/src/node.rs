@@ -378,6 +378,8 @@ pub struct TailboneNode<
     capability_version: u16,
     hostname: heapless::String<64>,
     os: heapless::String<32>,
+    os_version: heapless::String<64>,
+    ipn_version: heapless::String<32>,
 }
 
 impl<
@@ -507,6 +509,10 @@ impl<
         let _ = hostname.push_str(cfg.hostname);
         let mut os = heapless::String::new();
         let _ = os.push_str(cfg.os);
+        let mut os_version = heapless::String::new();
+        let _ = os_version.push_str(cfg.os_version);
+        let mut ipn_version = heapless::String::new();
+        let _ = ipn_version.push_str(cfg.ipn_version);
 
         let mut node = N::from_node(Self {
             wg,
@@ -530,6 +536,8 @@ impl<
             capability_version: cfg.capability_version,
             hostname,
             os,
+            os_version,
+            ipn_version,
         });
 
         // Wait for the initial netmap containing our Tailscale IP + DERPMap + peers.
@@ -1096,6 +1104,8 @@ impl<
                 read_only: false,
                 hostname: &self.hostname,
                 os: &self.os,
+                os_version: &self.os_version,
+                ipn_version: &self.ipn_version,
                 preferred_derp: self.preferred_derp,
             },
             &mut req_buf,

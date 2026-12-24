@@ -259,6 +259,10 @@ async fn main(spawner: Spawner) -> ! {
     // DERP servers append a self-signed key certificate to their TLS chain,
     // which the embedded verifier does not handle. Use direct UDP instead.
     cfg.allow_derp = false;
+    // Report tailbone and the hardware platform to the Tailscale admin UI.
+    cfg.os = "tailbone";
+    cfg.os_version = "ESP32-C3";
+    cfg.ipn_version = concat!("tailbone-", env!("CARGO_PKG_VERSION"));
     let clock = EmbassyClock;
 
     info!("Connecting to control server {}", control_url);
