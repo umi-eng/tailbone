@@ -52,11 +52,14 @@ use smoltcp::socket::udp::PacketMetadata;
 use static_cell::StaticCell;
 use tailbone_client::Auth;
 use tailbone_client::ClientConfig;
+use tailbone_proto::Clock;
 use tailbone_proto::DiscoPrivate;
 use tailbone_proto::MachinePrivate;
 use tailbone_proto::MachinePublic;
 use tailbone_proto::NodePrivate;
 use tailbone_proto::PeerTable;
+use tailbone_smoltcp::AuthPoll;
+use tailbone_smoltcp::ControlConnect;
 use tailbone_smoltcp::TailboneNode;
 use wg_proto::AllowedIp;
 use wg_proto::Duration as WgDuration;
@@ -68,6 +71,7 @@ use wg_proto::Tunnel;
 use crate::net::EmbassyStream;
 use crate::net::EmbassyTcpConnector;
 use crate::net::EmbassyUdp;
+use crate::net::NetError;
 use crate::net::OUTER_UDP_PORT;
 use crate::platform::EmbassyClock;
 use crate::platform::EspRng;
@@ -225,7 +229,6 @@ async fn main(spawner: Spawner) -> ! {
     );
 
     let control_url = option_env!("CONTROL_URL").unwrap_or("https://controlplane.tailscale.com");
-    let auth_key = option_env!("PREAUTH_KEY").expect("PREAUTH_KEY must be set at build time");
     let hostname = option_env!("HOSTNAME").unwrap_or("esp32c3");
 
     let mut crypto = SoftwareCrypto;
@@ -253,7 +256,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut cfg = ClientConfig::new(
         control_url,
         hostname,
-        Auth::PreAuthKey(auth_key),
+        Auth::Interactive,
         machine_key,
         node_key,
         disco_key,
@@ -273,14 +276,36 @@ async fn main(spawner: Spawner) -> ! {
 
     info!("Connecting to control server {}", control_url);
     log_heap("before connect");
+    let control = match Node::connect_control(&mut connector, &crypto, &mut rng, &cfg)
+        .await
+        .expect("connect to control plane")
+    {
+        ControlConnect::Authorized(c) => c,
+        ControlConnect::Rejected(msg) => panic!("registration rejected: {msg}"),
+        ControlConnect::Pending(mut pending) => {
+            info!("Open this URL in a browser to log in: {}", pending.auth_url());
+            loop {
+                match pending.poll::<NetError>(&cfg, &mut crypto).await {
+                    Ok(AuthPoll::Pending) => clock.sleep(WgDuration::from_secs(2)).await,
+                    Ok(AuthPoll::Authorized(c)) => break c,
+                    Ok(AuthPoll::Rejected(msg)) => panic!("registration rejected: {msg}"),
+                    Err(e) => {
+                        warn!("poll auth: {e:?}");
+                        clock.sleep(WgDuration::from_secs(2)).await;
+                    }
+                }
+            }
+        }
+    };
     // Build the node in a heap allocation: TailboneNode is ~21 KiB, and keeping
     // it inline in the connect future and its return value makes the main
     // task's DRAM-backed stack overflow during the TLS handshake.
-    let mut node = Node::connect_boxed(
+    let mut node = Node::finish_boxed(
+        control,
         &mut connector,
         &mut udp,
         &clock,
-        SoftwareCrypto,
+        crypto,
         &mut rng,
         &cfg,
         tunnel,

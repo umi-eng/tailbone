@@ -129,6 +129,62 @@ impl<CE, SE, UE> From<ControlClientError<CE, SE>> for NodeError<CE, SE, UE> {
     }
 }
 
+/// Result of starting a control connection.
+#[allow(clippy::large_enum_variant)]
+pub enum ControlConnect<S: TcpStream, C: Crypto> {
+    /// Authorized; pass the client to [`TailboneNode::finish`].
+    Authorized(ControlClient<S, C>),
+    /// Waiting for interactive login approval.
+    Pending(PendingAuth<S, C>),
+    /// The control server rejected registration.
+    Rejected(heapless::String<128>),
+}
+
+/// A control connection awaiting interactive login approval.
+pub struct PendingAuth<S: TcpStream, C: Crypto> {
+    control: Option<ControlClient<S, C>>,
+    auth_url: heapless::String<256>,
+}
+
+/// Outcome of polling for interactive login approval.
+#[allow(clippy::large_enum_variant)]
+pub enum AuthPoll<S: TcpStream, C: Crypto> {
+    Pending,
+    Authorized(ControlClient<S, C>),
+    Rejected(heapless::String<128>),
+}
+
+impl<S: TcpStream, C: Crypto> PendingAuth<S, C> {
+    /// The URL the user must open in a browser to approve this node.
+    pub fn auth_url(&self) -> &str {
+        &self.auth_url
+    }
+
+    pub fn into_auth_url(self) -> heapless::String<256> {
+        self.auth_url
+    }
+
+    /// Polls the control server once. Call again after a short delay while the
+    /// result is [`AuthPoll::Pending`]. Transient errors (e.g. a long-poll
+    /// timeout, HTTP 510) can be retried by calling this again.
+    pub async fn poll<CE>(
+        &mut self,
+        cfg: &ClientConfig<'_>,
+        crypto: &mut impl Crypto,
+    ) -> Result<AuthPoll<S, C>, ControlClientError<CE, S::Error>> {
+        let control = self.control.as_mut().expect("polled after authorization");
+        let reg = control.register::<CE>(cfg, crypto, Some(&self.auth_url)).await?;
+        if !reg.error.is_empty() {
+            return Ok(AuthPoll::Rejected(reg.error));
+        }
+        if reg.machine_authorized {
+            Ok(AuthPoll::Authorized(self.control.take().expect("control present")))
+        } else {
+            Ok(AuthPoll::Pending)
+        }
+    }
+}
+
 /// Storage abstraction so the connect logic can construct the node either
 /// inline (`connect`) or on the heap (`connect_boxed`).
 trait NodeStorage: core::ops::DerefMut + Sized {
@@ -447,8 +503,119 @@ impl<
         .map(|node| node.0)
     }
 
+    /// Connects to the control server and registers. Returns an authorized
+    /// control client, a pending interactive login, or a rejection.
+    #[allow(clippy::result_large_err)]
+    pub async fn connect_control<Conn>(
+        connector: &mut Conn,
+        crypto: &C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+    ) -> Result<ControlConnect<S, C>, ControlClientError<Conn::Error, S::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+    {
+        let mut crypto = crypto.clone();
+        let mut control =
+            ControlClient::<S, C>::connect(connector, crypto.clone(), rng, cfg).await?;
+        let reg = control.register::<Conn::Error>(cfg, &mut crypto, None).await?;
+        if !reg.error.is_empty() {
+            return Ok(ControlConnect::Rejected(reg.error));
+        }
+        if !reg.machine_authorized && !reg.auth_url.is_empty() {
+            return Ok(ControlConnect::Pending(PendingAuth {
+                control: Some(control),
+                auth_url: reg.auth_url,
+            }));
+        }
+        Ok(ControlConnect::Authorized(control))
+    }
+
+    /// Finishes connecting with an authorized control client from
+    /// [`Self::connect_control`] or [`PendingAuth::poll`].
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub async fn finish<Conn, U, Clk>(
+        control: ControlClient<S, C>,
+        connector: &mut Conn,
+        udp: &mut U,
+        clock: &Clk,
+        crypto: C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+        tunnel: Tunnel<'a, C, REPLAY_WORDS>,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+    ) -> Result<Self, NodeError<Conn::Error, S::Error, U::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+        U: UdpTransport,
+        Clk: Clock,
+    {
+        Self::finish_inner::<InlineNode<Self>, Conn, U, Clk>(
+            control, connector, udp, clock, crypto, rng, cfg, tunnel, peers,
+        )
+        .await
+        .map(|node| node.0)
+    }
+
+    /// Boxed variant of [`Self::finish`] for constrained targets.
+    #[cfg(feature = "alloc")]
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub async fn finish_boxed<Conn, U, Clk>(
+        control: ControlClient<S, C>,
+        connector: &mut Conn,
+        udp: &mut U,
+        clock: &Clk,
+        crypto: C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+        tunnel: Tunnel<'a, C, REPLAY_WORDS>,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+    ) -> Result<Box<Self>, NodeError<Conn::Error, S::Error, U::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+        U: UdpTransport,
+        Clk: Clock,
+    {
+        Self::finish_inner::<BoxedNode<Self>, Conn, U, Clk>(
+            control, connector, udp, clock, crypto, rng, cfg, tunnel, peers,
+        )
+        .await
+        .map(|node| node.0)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     async fn connect_inner<N, Conn, U, Clk>(
+        connector: &mut Conn,
+        udp: &mut U,
+        clock: &Clk,
+        crypto: C,
+        rng: &mut impl Random,
+        cfg: &ClientConfig<'_>,
+        tunnel: Tunnel<'a, C, REPLAY_WORDS>,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+    ) -> Result<N, NodeError<Conn::Error, S::Error, U::Error>>
+    where
+        Conn: TcpConnector<Stream = S>,
+        U: UdpTransport,
+        Clk: Clock,
+        N: NodeStorage<Target = Self>,
+    {
+        let control = match Self::connect_control::<Conn>(connector, &crypto, rng, cfg).await? {
+            ControlConnect::Authorized(c) => c,
+            ControlConnect::Pending(p) => {
+                return Err(NodeError::NeedsInteractiveAuth(p.into_auth_url()));
+            }
+            ControlConnect::Rejected(m) => return Err(NodeError::RegistrationRejected(m)),
+        };
+        Self::finish_inner::<N, Conn, U, Clk>(
+            control, connector, udp, clock, crypto, rng, cfg, tunnel, peers,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    async fn finish_inner<N, Conn, U, Clk>(
+        mut control: ControlClient<S, C>,
         connector: &mut Conn,
         udp: &mut U,
         clock: &Clk,
@@ -466,17 +633,6 @@ impl<
     {
         let url = ControlUrl::parse(cfg.control_url)
             .ok_or(NodeError::Control(ControlClientError::InvalidUrl))?;
-
-        let mut control =
-            ControlClient::<S, C>::connect(connector, crypto.clone(), rng, cfg).await?;
-
-        let reg = control.register::<Conn::Error>(cfg, &mut crypto, None).await?;
-        if !reg.error.is_empty() {
-            return Err(NodeError::RegistrationRejected(reg.error));
-        }
-        if !reg.machine_authorized && !reg.auth_url.is_empty() {
-            return Err(NodeError::NeedsInteractiveAuth(reg.auth_url));
-        }
 
         let local_node_pub = cfg.node_key.public(&mut crypto);
         let local_disco_pub = cfg.disco_key.public(&mut crypto);

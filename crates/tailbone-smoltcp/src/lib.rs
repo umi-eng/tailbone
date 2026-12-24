@@ -11,7 +11,10 @@ pub mod std_net;
 #[cfg(feature = "tls")]
 pub mod std_tls;
 
+pub use node::AuthPoll;
+pub use node::ControlConnect;
 pub use node::NodeError;
+pub use node::PendingAuth;
 pub use node::TailboneNode;
 pub use smoltcp_net::SmoltcpNetError;
 pub use smoltcp_net::SmoltcpTcp;
