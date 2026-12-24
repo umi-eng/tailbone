@@ -1,6 +1,5 @@
-use core::fmt::Write as _;
-
 use crate::JsonError;
+use core::fmt::Write as _;
 
 /// Writes JSON into a caller-owned byte buffer.
 ///
