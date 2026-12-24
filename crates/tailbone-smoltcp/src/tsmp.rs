@@ -2,9 +2,10 @@
 //!
 //! TSMP uses IP protocol 99 and is handled by Tailscale nodes before packets
 //! reach the host network stack. `tailscale ping --tsmp` sends a TSMP ping
-//! (`'p'` + 8 opaque bytes) and expects a TSMP pong (`'o'` + the same 8 bytes
-//! + a 2-byte peer API port). smoltcp has no notion of protocol 99, so this
-//! device wrapper intercepts TSMP pings on ingress and answers them directly.
+//! (`'p'` followed by 8 opaque bytes) and expects a TSMP pong (`'o'` followed
+//! by the same 8 bytes and a 2-byte peer API port). smoltcp has no notion of
+//! protocol 99, so this device wrapper intercepts TSMP pings on ingress and
+//! answers them directly.
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::phy::Device;
