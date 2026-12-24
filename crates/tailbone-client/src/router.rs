@@ -201,6 +201,9 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
             disco::Message::CallMeMaybe { endpoints } => {
                 for ep in endpoints {
                     let ep = Endpoint::from(ep);
+                    if !is_valid_endpoint(ep) {
+                        continue;
+                    }
                     if !peer.endpoints.contains(&ep) {
                         let _ = peer.endpoints.push(ep);
                     }
@@ -233,6 +236,9 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
                 let mut targets = Vec::new();
                 for ep in endpoints {
                     let ep = Endpoint::from(ep);
+                    if !is_valid_endpoint(ep) {
+                        continue;
+                    }
                     if !peer.endpoints.contains(&ep) {
                         let _ = peer.endpoints.push(ep);
                     }
@@ -251,6 +257,11 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
             _ => None,
         }
     }
+}
+
+fn is_valid_endpoint(ep: Endpoint) -> bool {
+    let addr = ep.to_socket_addr();
+    addr.port() != 0 && is_routable(addr.ip())
 }
 
 fn is_routable(ip: core::net::IpAddr) -> bool {
