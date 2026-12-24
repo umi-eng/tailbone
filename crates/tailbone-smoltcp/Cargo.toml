@@ -20,6 +20,7 @@ std = [
   "dep:embassy-time",
   "embassy-time?/std",
   "embassy-time?/generic-queue-8",
+  "dep:getrandom",
 ]
 tls = ["std", "dep:rustls", "dep:webpki-roots"]
 
@@ -40,6 +41,7 @@ log = "0.4"
 embedded-io-async.workspace = true
 embassy-futures.workspace = true
 embassy-time = { workspace = true, optional = true }
+getrandom = { version = "0.3", optional = true }
 rustls = { workspace = true, optional = true, features = ["ring", "std", "tls12"] }
 webpki-roots = { workspace = true, optional = true }
 

@@ -91,30 +91,23 @@ impl Clock for StdClock {
     }
 }
 
-pub struct StdRng(u64);
+/// OS-backed CSPRNG for keys, ephemeral keys, and nonces.
+///
+/// Every call fills the buffer directly from the operating system's
+/// cryptographically secure generator via `getrandom`, so there is no
+/// seed to choose, reuse, or leak.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdRng;
 
 impl StdRng {
-    pub fn from_seed(seed: u64) -> Self {
-        Self(seed | 1)
-    }
-
-    pub fn from_time() -> Self {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let seed = (nanos as u64) ^ ((nanos >> 64) as u64) ^ (&nanos as *const u128 as u64);
-        Self(seed | 1)
+    pub fn new() -> Self {
+        Self
     }
 }
 
 impl Random for StdRng {
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), wg_proto::RandomError> {
-        for chunk in dest.chunks_mut(8) {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            let val = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
-            chunk.copy_from_slice(&val[..chunk.len()]);
-        }
-        Ok(())
+        getrandom::fill(dest).map_err(|_| wg_proto::RandomError)
     }
 }
 
