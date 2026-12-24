@@ -85,7 +85,7 @@ async fn main(_spawner: Spawner) {
     let mut udp = StdUdpTransport::bind(SocketAddr::from(([0, 0, 0, 0], 0))).expect("bind udp");
     let clock = StdClock::new();
     let mut connector = StdTlsConnector::new();
-    let cfg = ClientConfig::new(
+    let mut cfg = ClientConfig::new(
         control_url,
         hostname,
         Auth::PreAuthKey(auth_key),
@@ -93,6 +93,10 @@ async fn main(_spawner: Spawner) {
         node_key,
         disco_key,
     );
+    let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    cfg.os = "tailbone";
+    cfg.os_version = &platform;
+    cfg.ipn_version = concat!("tailbone-", env!("CARGO_PKG_VERSION"));
 
     let mut node = match Node::connect(
         &mut connector,

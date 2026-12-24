@@ -59,6 +59,12 @@ pub struct ClientConfig<'a> {
     pub auth: Auth<'a>,
     pub hostname: &'a str,
     pub os: &'a str,
+    /// Reported to the control plane as `Hostinfo.OSVersion` (e.g. the kernel
+    /// version or board/firmware revision). Shown next to the OS in the admin UI.
+    pub os_version: &'a str,
+    /// Reported to the control plane as `Hostinfo.IPNVersion`. Shown as the
+    /// client version in the admin UI.
+    pub ipn_version: &'a str,
     pub capability_version: u16,
     pub ephemeral: bool,
     pub allow_direct: bool,
@@ -83,7 +89,9 @@ impl<'a> ClientConfig<'a> {
             disco_key,
             auth,
             hostname,
-            os: "embedded",
+            os: "tailbone",
+            os_version: "",
+            ipn_version: concat!("tailbone-", env!("CARGO_PKG_VERSION")),
             capability_version: DEFAULT_CAPABILITY_VERSION,
             ephemeral: false,
             allow_direct: true,

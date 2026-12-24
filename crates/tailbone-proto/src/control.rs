@@ -57,6 +57,8 @@ pub struct RegisterParams<'a> {
     pub followup: Option<&'a str>,
     pub hostname: &'a str,
     pub os: &'a str,
+    pub os_version: &'a str,
+    pub ipn_version: &'a str,
     pub ephemeral: bool,
 }
 
@@ -98,6 +100,14 @@ pub fn encode_register_request(
     w.str_val(params.hostname)?;
     w.key("OS")?;
     w.str_val(params.os)?;
+    if !params.os_version.is_empty() {
+        w.key("OSVersion")?;
+        w.str_val(params.os_version)?;
+    }
+    if !params.ipn_version.is_empty() {
+        w.key("IPNVersion")?;
+        w.str_val(params.ipn_version)?;
+    }
     w.end_object()?;
 
     w.end_object()?;
@@ -147,6 +157,8 @@ pub struct MapParams<'a> {
     pub read_only: bool,
     pub hostname: &'a str,
     pub os: &'a str,
+    pub os_version: &'a str,
+    pub ipn_version: &'a str,
     pub preferred_derp: u16,
 }
 
@@ -191,6 +203,14 @@ pub fn encode_map_request(params: &MapParams<'_>, out: &mut [u8]) -> Result<usiz
     w.str_val(params.hostname)?;
     w.key("OS")?;
     w.str_val(params.os)?;
+    if !params.os_version.is_empty() {
+        w.key("OSVersion")?;
+        w.str_val(params.os_version)?;
+    }
+    if !params.ipn_version.is_empty() {
+        w.key("IPNVersion")?;
+        w.str_val(params.ipn_version)?;
+    }
     if params.preferred_derp != 0 {
         w.key("NetInfo")?;
         w.begin_object()?;
@@ -371,7 +391,9 @@ mod tests {
                 auth_key: Some("tskey-auth-123"),
                 followup: None,
                 hostname: "sensor-01",
-                os: "embedded",
+                os: "tailbone",
+                os_version: "board-v1",
+                ipn_version: "tailbone-0.1.0",
                 ephemeral: true,
             },
             &mut buf,
@@ -381,5 +403,7 @@ mod tests {
         assert!(s.contains("\"Version\":130"));
         assert!(s.contains("\"AuthKey\":\"tskey-auth-123\""));
         assert!(s.contains("\"Hostname\":\"sensor-01\""));
+        assert!(s.contains("\"OSVersion\":\"board-v1\""));
+        assert!(s.contains("\"IPNVersion\":\"tailbone-0.1.0\""));
     }
 }
