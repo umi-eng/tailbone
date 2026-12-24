@@ -337,4 +337,213 @@ mod tests {
         assert_eq!(got_b.as_str(), "hi \"there\"\n");
         assert!(!got_c);
     }
+
+    #[test]
+    fn peek_skips_whitespace_and_reports_eof() {
+        let mut r = JsonReader::new(b" \t\r\n 42");
+        assert_eq!(r.peek(), Some(b'4'));
+        // Peeking does not consume the byte.
+        assert_eq!(r.peek(), Some(b'4'));
+
+        let mut r = JsonReader::new(b"   ");
+        assert_eq!(r.peek(), None);
+    }
+
+    #[test]
+    fn expect_object_and_array_errors() {
+        assert_eq!(JsonReader::new(b"").expect_object(), Err(JsonError::UnexpectedEof));
+        assert_eq!(JsonReader::new(b"[").expect_object(), Err(JsonError::UnexpectedToken));
+        assert_eq!(JsonReader::new(b"").expect_array(), Err(JsonError::UnexpectedEof));
+        assert_eq!(JsonReader::new(b"{").expect_array(), Err(JsonError::UnexpectedToken));
+
+        let mut r = JsonReader::new(b" { } ");
+        r.expect_object().unwrap();
+        let mut first = true;
+        assert_eq!(r.next_object_key(&mut first).unwrap(), None);
+    }
+
+    #[test]
+    fn object_keys_require_commas_and_colons() {
+        let mut r = JsonReader::new(br#"{"a":1,"b":2}"#);
+        r.expect_object().unwrap();
+        let mut first = true;
+        assert_eq!(r.next_object_key(&mut first).unwrap(), Some("a"));
+        assert_eq!(r.read_u64().unwrap(), 1);
+        assert_eq!(r.next_object_key(&mut first).unwrap(), Some("b"));
+        assert_eq!(r.read_u64().unwrap(), 2);
+        assert_eq!(r.next_object_key(&mut first).unwrap(), None);
+
+        let mut r = JsonReader::new(br#"{"a":1 "b":2}"#);
+        r.expect_object().unwrap();
+        let mut first = true;
+        assert_eq!(r.next_object_key(&mut first).unwrap(), Some("a"));
+        r.read_u64().unwrap();
+        assert_eq!(r.next_object_key(&mut first), Err(JsonError::UnexpectedToken));
+
+        let mut r = JsonReader::new(br#"{"a" 1}"#);
+        r.expect_object().unwrap();
+        let mut first = true;
+        assert_eq!(r.next_object_key(&mut first), Err(JsonError::UnexpectedToken));
+    }
+
+    #[test]
+    fn array_elements_require_commas() {
+        let mut r = JsonReader::new(b"[1, 2, 3]");
+        r.expect_array().unwrap();
+        let mut first = true;
+        let mut sum = 0;
+        while r.next_array_elem(&mut first).unwrap() {
+            sum += r.read_u64().unwrap();
+        }
+        assert_eq!(sum, 6);
+
+        let mut r = JsonReader::new(b"[]");
+        r.expect_array().unwrap();
+        let mut first = true;
+        assert!(!r.next_array_elem(&mut first).unwrap());
+
+        let mut r = JsonReader::new(b"[1 2]");
+        r.expect_array().unwrap();
+        let mut first = true;
+        assert!(r.next_array_elem(&mut first).unwrap());
+        r.read_u64().unwrap();
+        assert_eq!(r.next_array_elem(&mut first), Err(JsonError::UnexpectedToken));
+    }
+
+    #[test]
+    fn raw_string_returns_slice_and_skips_escapes() {
+        let mut r = JsonReader::new(br#""plain""#);
+        assert_eq!(r.raw_string().unwrap(), "plain");
+
+        // Escaped content is returned verbatim; callers that need unescaping
+        // should use `read_string`.
+        let mut r = JsonReader::new(br#""a\"b""#);
+        assert_eq!(r.raw_string().unwrap(), r#"a\"b"#);
+
+        assert_eq!(JsonReader::new(b"\"unterminated").raw_string(), Err(JsonError::UnexpectedEof));
+        assert_eq!(JsonReader::new(b"\"\xff\"").raw_string(), Err(JsonError::InvalidUtf8));
+        assert_eq!(JsonReader::new(b"x").raw_string(), Err(JsonError::UnexpectedToken));
+    }
+
+    #[test]
+    fn read_string_unescapes_sequences() {
+        let mut r = JsonReader::new(br#""\"\\\/\n\r\t\b\f\u0041""#);
+        let s = r.read_string::<32>().unwrap();
+        assert_eq!(s.as_str(), "\"\\/\n\r\t\u{8}\u{c}A");
+    }
+
+    #[test]
+    fn read_string_handles_utf8_and_invalid_unicode_escape() {
+        let mut r = JsonReader::new("\"héllo 🦀\"".as_bytes());
+        assert_eq!(r.read_string::<32>().unwrap().as_str(), "héllo 🦀");
+
+        // Lone surrogate escapes become the replacement character.
+        let mut r = JsonReader::new(br#""\uD800""#);
+        assert_eq!(r.read_string::<8>().unwrap().as_str(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn read_string_truncates_to_capacity() {
+        let mut r = JsonReader::new(br#""abcdef""#);
+        assert_eq!(r.read_string::<3>().unwrap().as_str(), "abc");
+    }
+
+    #[test]
+    fn read_string_errors() {
+        assert_eq!(JsonReader::new(b"\"abc").read_string::<8>(), Err(JsonError::UnexpectedEof));
+        assert_eq!(JsonReader::new(b"\"\\").read_string::<8>(), Err(JsonError::UnexpectedEof));
+        assert_eq!(JsonReader::new(b"\"\\q\"").read_string::<8>(), Err(JsonError::InvalidEscape));
+        assert_eq!(JsonReader::new(b"\"\\u12\"").read_string::<8>(), Err(JsonError::UnexpectedEof));
+        assert_eq!(
+            JsonReader::new(b"\"\\uZZZZ\"").read_string::<8>(),
+            Err(JsonError::InvalidEscape)
+        );
+        assert_eq!(
+            JsonReader::new(b"\"\xc3\x28\"").read_string::<8>(),
+            Err(JsonError::InvalidUtf8)
+        );
+        assert_eq!(JsonReader::new(b"x").read_string::<8>(), Err(JsonError::UnexpectedToken));
+    }
+
+    #[test]
+    fn read_bool_and_null() {
+        let mut r = JsonReader::new(b" true false ");
+        assert!(r.read_bool().unwrap());
+        assert!(!r.read_bool().unwrap());
+        assert_eq!(r.read_bool(), Err(JsonError::UnexpectedToken));
+
+        let mut r = JsonReader::new(b" null 1");
+        assert!(r.is_null());
+        assert!(!r.is_null());
+        assert_eq!(r.read_u64().unwrap(), 1);
+
+        let mut r = JsonReader::new(b"nul");
+        assert!(!r.is_null());
+    }
+
+    #[test]
+    fn read_numbers() {
+        let mut r = JsonReader::new(b"42 -7 18446744073709551615");
+        assert_eq!(r.read_u64().unwrap(), 42);
+        assert_eq!(r.read_i64().unwrap(), -7);
+        assert_eq!(r.read_u64().unwrap(), u64::MAX);
+
+        let mut r = JsonReader::new(b"-9223372036854775808");
+        assert_eq!(r.read_i64().unwrap(), i64::MIN);
+    }
+
+    #[test]
+    fn read_number_errors() {
+        assert_eq!(JsonReader::new(b"abc").read_u64(), Err(JsonError::InvalidNumber));
+        assert_eq!(JsonReader::new(b"-").read_u64(), Err(JsonError::InvalidNumber));
+        assert_eq!(JsonReader::new(b"-1").read_u64(), Err(JsonError::InvalidNumber));
+        assert_eq!(JsonReader::new(b"1.5").read_u64(), Err(JsonError::InvalidNumber));
+        assert_eq!(JsonReader::new(b"1e3").read_u64(), Err(JsonError::InvalidNumber));
+        assert_eq!(
+            JsonReader::new(b"18446744073709551616").read_u64(),
+            Err(JsonError::InvalidNumber)
+        );
+        assert_eq!(
+            JsonReader::new(b"9223372036854775808").read_i64(),
+            Err(JsonError::InvalidNumber)
+        );
+    }
+
+    #[test]
+    fn skip_value_handles_all_value_kinds() {
+        let mut r = JsonReader::new(
+            br#"{"s":"x","n":-1.5e+3,"t":true,"f":false,"z":null,"o":{"a":[1,2,{"b":"c"}]},"arr":[]} 99"#,
+        );
+        r.skip_value().unwrap();
+        assert_eq!(r.read_u64().unwrap(), 99);
+
+        let mut r = JsonReader::new(b"\"str\" 1");
+        r.skip_value().unwrap();
+        assert_eq!(r.read_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn skip_value_errors() {
+        assert_eq!(JsonReader::new(b"").skip_value(), Err(JsonError::UnexpectedEof));
+        assert_eq!(JsonReader::new(b"@").skip_value(), Err(JsonError::UnexpectedToken));
+        assert_eq!(JsonReader::new(b"nul").skip_value(), Err(JsonError::UnexpectedToken));
+        assert_eq!(JsonReader::new(b"\"unterminated").skip_value(), Err(JsonError::UnexpectedEof));
+        assert_eq!(JsonReader::new(b"[1,]").skip_value(), Err(JsonError::UnexpectedToken));
+    }
+
+    #[test]
+    fn skip_value_enforces_depth_limit() {
+        // 33 nested arrays are accepted; 34 exceed the limit.
+        let mut ok = [0u8; 66];
+        ok[..33].fill(b'[');
+        ok[33..].fill(b']');
+        let mut r = JsonReader::new(&ok);
+        r.skip_value().unwrap();
+
+        let mut deep = [0u8; 68];
+        deep[..34].fill(b'[');
+        deep[34..].fill(b']');
+        let mut r = JsonReader::new(&deep);
+        assert_eq!(r.skip_value(), Err(JsonError::DepthExceeded));
+    }
 }

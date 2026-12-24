@@ -35,3 +35,31 @@ impl fmt::Display for JsonError {
 }
 
 impl core::error::Error for JsonError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display(e: JsonError) -> heapless::String<64> {
+        let mut s = heapless::String::new();
+        core::fmt::write(&mut s, format_args!("{e}")).unwrap();
+        s
+    }
+
+    #[test]
+    fn display_messages() {
+        assert_eq!(display(JsonError::BufferTooSmall).as_str(), "buffer too small");
+        assert_eq!(display(JsonError::UnexpectedEof).as_str(), "unexpected end of input");
+        assert_eq!(display(JsonError::UnexpectedToken).as_str(), "unexpected token");
+        assert_eq!(display(JsonError::InvalidNumber).as_str(), "invalid number");
+        assert_eq!(display(JsonError::InvalidUtf8).as_str(), "invalid UTF-8");
+        assert_eq!(display(JsonError::InvalidEscape).as_str(), "invalid escape sequence");
+        assert_eq!(display(JsonError::DepthExceeded).as_str(), "maximum nesting depth exceeded");
+    }
+
+    #[test]
+    fn implements_error_trait() {
+        fn assert_error<E: core::error::Error>() {}
+        assert_error::<JsonError>();
+    }
+}
