@@ -78,8 +78,12 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
     /// Handles an incoming STUN response. Returns `Some(addr)` if a new self endpoint was learned.
     pub fn handle_stun(&mut self, pkt: &[u8]) -> Option<SocketAddr> {
         let (txid, addr) = stun::parse_binding_response(pkt)?;
-        if self.stun_txid == Some(txid) {
-            self.stun_txid = None;
+        if self.stun_txid != Some(txid) {
+            return None;
+        }
+        self.stun_txid = None;
+        if !is_routable(addr.ip()) {
+            return None;
         }
         if self.add_self_endpoint(addr) { Some(addr) } else { None }
     }
