@@ -297,6 +297,8 @@ impl<S: TcpStream, C: Crypto> ControlClient<S, C> {
                 os_version: cfg.os_version,
                 ipn_version: cfg.ipn_version,
                 ephemeral: cfg.ephemeral,
+                peerapi_port: cfg.peerapi_port,
+                peerapi_ipv6: cfg.peerapi_ipv6,
             },
             &mut req_buf,
         )?;
@@ -334,6 +336,8 @@ impl<S: TcpStream, C: Crypto> ControlClient<S, C> {
                 os_version: cfg.os_version,
                 ipn_version: cfg.ipn_version,
                 preferred_derp,
+                peerapi_port: cfg.peerapi_port,
+                peerapi_ipv6: cfg.peerapi_ipv6,
             },
             &mut req_buf,
         )?;
@@ -362,6 +366,8 @@ impl<S: TcpStream, C: Crypto> ControlClient<S, C> {
                 os_version: cfg.os_version,
                 ipn_version: cfg.ipn_version,
                 preferred_derp,
+                peerapi_port: cfg.peerapi_port,
+                peerapi_ipv6: cfg.peerapi_ipv6,
             },
             &mut req_buf,
         )?;

@@ -67,6 +67,13 @@ pub struct ClientConfig<'a> {
     pub ipn_version: &'a str,
     pub capability_version: u16,
     pub ephemeral: bool,
+    /// Port of the node's PeerAPI HTTP server, advertised to the control plane
+    /// via `Hostinfo.Services` so peers can reach it with `tailscale ping --peerapi`.
+    /// Zero disables advertisement.
+    pub peerapi_port: u16,
+    /// Whether to also advertise a `peerapi6` service. Only enable when the node
+    /// actually serves PeerAPI over IPv6.
+    pub peerapi_ipv6: bool,
     pub allow_direct: bool,
     pub allow_derp: bool,
     pub derp_tls_override: Option<bool>,
@@ -94,6 +101,8 @@ impl<'a> ClientConfig<'a> {
             ipn_version: concat!("tailbone-", env!("CARGO_PKG_VERSION")),
             capability_version: DEFAULT_CAPABILITY_VERSION,
             ephemeral: false,
+            peerapi_port: 0,
+            peerapi_ipv6: false,
             allow_direct: true,
             allow_derp: true,
             derp_tls_override: None,

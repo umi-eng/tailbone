@@ -263,6 +263,8 @@ async fn main(spawner: Spawner) -> ! {
     cfg.os = "tailbone";
     cfg.os_version = "ESP32-C3";
     cfg.ipn_version = concat!("tailbone-", env!("CARGO_PKG_VERSION"));
+    // The inner HTTP server on :80 answers `tailscale ping --peerapi`.
+    cfg.peerapi_port = 80;
     let clock = EmbassyClock;
 
     info!("Connecting to control server {}", control_url);

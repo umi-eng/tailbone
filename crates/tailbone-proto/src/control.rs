@@ -60,6 +60,12 @@ pub struct RegisterParams<'a> {
     pub os_version: &'a str,
     pub ipn_version: &'a str,
     pub ephemeral: bool,
+    /// Port of the node's PeerAPI HTTP server, advertised in `Hostinfo.Services`.
+    /// Zero means no PeerAPI server is advertised.
+    pub peerapi_port: u16,
+    /// Whether to also advertise a `peerapi6` service. Only set this when the
+    /// node actually serves PeerAPI over IPv6.
+    pub peerapi_ipv6: bool,
 }
 
 pub fn encode_register_request(
@@ -108,10 +114,34 @@ pub fn encode_register_request(
         w.key("IPNVersion")?;
         w.str_val(params.ipn_version)?;
     }
+    write_peerapi_services(&mut w, params.peerapi_port, params.peerapi_ipv6)?;
     w.end_object()?;
 
     w.end_object()?;
     Ok(w.finish())
+}
+
+fn write_peerapi_services(
+    w: &mut JsonWriter<'_>,
+    port: u16,
+    ipv6: bool,
+) -> Result<(), ControlError> {
+    if port == 0 {
+        return Ok(());
+    }
+    w.key("Services")?;
+    w.begin_array()?;
+    let protos = if ipv6 { &["peerapi4", "peerapi6"][..] } else { &["peerapi4"][..] };
+    for proto in protos {
+        w.begin_object()?;
+        w.key("Proto")?;
+        w.str_val(proto)?;
+        w.key("Port")?;
+        w.u64_val(port as u64)?;
+        w.end_object()?;
+    }
+    w.end_array()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -160,6 +190,12 @@ pub struct MapParams<'a> {
     pub os_version: &'a str,
     pub ipn_version: &'a str,
     pub preferred_derp: u16,
+    /// Port of the node's PeerAPI HTTP server, advertised in `Hostinfo.Services`.
+    /// Zero means no PeerAPI server is advertised.
+    pub peerapi_port: u16,
+    /// Whether to also advertise a `peerapi6` service. Only set this when the
+    /// node actually serves PeerAPI over IPv6.
+    pub peerapi_ipv6: bool,
 }
 
 pub fn encode_map_request(params: &MapParams<'_>, out: &mut [u8]) -> Result<usize, ControlError> {
@@ -218,6 +254,7 @@ pub fn encode_map_request(params: &MapParams<'_>, out: &mut [u8]) -> Result<usiz
         w.u64_val(params.preferred_derp as u64)?;
         w.end_object()?;
     }
+    write_peerapi_services(&mut w, params.peerapi_port, params.peerapi_ipv6)?;
     w.end_object()?;
 
     w.end_object()?;
@@ -396,6 +433,8 @@ mod tests {
                 os_version: "board-v1",
                 ipn_version: "tailbone-0.1.0",
                 ephemeral: true,
+                peerapi_port: 80,
+                peerapi_ipv6: true,
             },
             &mut buf,
         )
@@ -406,5 +445,7 @@ mod tests {
         assert!(s.contains("\"Hostname\":\"sensor-01\""));
         assert!(s.contains("\"OSVersion\":\"board-v1\""));
         assert!(s.contains("\"IPNVersion\":\"tailbone-0.1.0\""));
+        assert!(s.contains("\"Services\":[{\"Proto\":\"peerapi4\",\"Port\":80}"));
+        assert!(s.contains("{\"Proto\":\"peerapi6\",\"Port\":80}"));
     }
 }
