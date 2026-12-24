@@ -1019,8 +1019,6 @@ impl<const MAX_PEERS: usize, const MAX_IPS: usize, const MAX_EPS: usize, const M
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
     use super::*;
     use crate::control::parse_map_response;
 
@@ -1104,30 +1102,5 @@ mod tests {
         parser.feed(b"{\"KeepAlive\":false}", &mut sink);
         parser.finish_frame().unwrap();
         assert!(!sink.update.keep_alive);
-    }
-
-    #[test]
-    fn parses_real_netmap_example_in_small_chunks() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../netmap-example.json");
-        let Ok(json) = std::fs::read(path) else {
-            // Local fixture from the memory analysis, absent in a clean checkout.
-            return;
-        };
-        let json = json.as_slice();
-        let mut whole_parser = MapStreamParser::<8, 4, 4, 4>::new();
-        let mut whole = CollectSink::<8, 4, 4, 4>::default();
-        whole_parser.feed(json, &mut whole);
-        whole_parser.finish_frame().unwrap();
-
-        let mut chunked_parser = MapStreamParser::<8, 4, 4, 4>::new();
-        let mut chunked = CollectSink::<8, 4, 4, 4>::default();
-        for chunk in json.chunks(7) {
-            chunked_parser.feed(chunk, &mut chunked);
-        }
-        chunked_parser.finish_frame().unwrap();
-
-        assert_eq!(chunked.update, whole.update);
-        assert_eq!(whole.update.peers_changed.len(), 8);
-        assert!(!whole.update.derp_map.as_ref().unwrap().regions.is_empty());
     }
 }
