@@ -1,10 +1,10 @@
-use crate::json::JsonWriter;
 use crate::key::NodePrivate;
 use crate::key::NodePublic;
 use crate::nacl::NONCE_LEN;
 use crate::nacl::SharedKey;
 use crate::nacl::TAG_LEN;
 use core::fmt::Write as _;
+use tailbone_json::JsonWriter;
 use wg_proto::Crypto;
 use wg_proto::CryptoError;
 use wg_proto::Random;

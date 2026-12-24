@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+  "crates/tailbone-json",
   "crates/tailbone-proto",
   "crates/tailbone-client",
   "crates/tailbone-smoltcp",
@@ -14,6 +15,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.91"
 
 [workspace.dependencies]
+tailbone-json = { path = "crates/tailbone-json", default-features = false }
 tailbone-proto = { path = "crates/tailbone-proto", default-features = false }
 tailbone-client = { path = "crates/tailbone-client", default-features = false }
 tailbone-smoltcp = { path = "crates/tailbone-smoltcp", default-features = false }

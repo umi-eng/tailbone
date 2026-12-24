@@ -9,7 +9,6 @@ pub mod derp;
 pub mod disco;
 pub mod endpoint;
 pub mod h2;
-pub mod json;
 pub mod key;
 pub mod map_stream;
 pub mod nacl;

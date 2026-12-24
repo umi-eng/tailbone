@@ -1,161 +1,10 @@
-use core::fmt::Write as _;
+use crate::JsonError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JsonError {
-    BufferTooSmall,
-    UnexpectedEof,
-    UnexpectedToken,
-    InvalidNumber,
-    InvalidUtf8,
-    InvalidEscape,
-    DepthExceeded,
-}
-
-pub struct JsonWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-    need_comma: bool,
-}
-
-impl<'a> JsonWriter<'a> {
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0, need_comma: false }
-    }
-
-    pub fn finish(self) -> usize {
-        self.pos
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.pos]
-    }
-
-    fn push_byte(&mut self, b: u8) -> Result<(), JsonError> {
-        if self.pos >= self.buf.len() {
-            return Err(JsonError::BufferTooSmall);
-        }
-        self.buf[self.pos] = b;
-        self.pos += 1;
-        Ok(())
-    }
-
-    fn push_bytes(&mut self, s: &[u8]) -> Result<(), JsonError> {
-        if self.pos + s.len() > self.buf.len() {
-            return Err(JsonError::BufferTooSmall);
-        }
-        self.buf[self.pos..self.pos + s.len()].copy_from_slice(s);
-        self.pos += s.len();
-        Ok(())
-    }
-
-    fn comma(&mut self) -> Result<(), JsonError> {
-        if self.need_comma {
-            self.push_byte(b',')?;
-        }
-        self.need_comma = false;
-        Ok(())
-    }
-
-    pub fn begin_object(&mut self) -> Result<(), JsonError> {
-        self.comma()?;
-        self.push_byte(b'{')?;
-        self.need_comma = false;
-        Ok(())
-    }
-
-    pub fn end_object(&mut self) -> Result<(), JsonError> {
-        self.push_byte(b'}')?;
-        self.need_comma = true;
-        Ok(())
-    }
-
-    pub fn begin_array(&mut self) -> Result<(), JsonError> {
-        self.comma()?;
-        self.push_byte(b'[')?;
-        self.need_comma = false;
-        Ok(())
-    }
-
-    pub fn end_array(&mut self) -> Result<(), JsonError> {
-        self.push_byte(b']')?;
-        self.need_comma = true;
-        Ok(())
-    }
-
-    pub fn key(&mut self, k: &str) -> Result<(), JsonError> {
-        self.comma()?;
-        self.write_escaped_str(k)?;
-        self.push_byte(b':')?;
-        self.need_comma = false;
-        Ok(())
-    }
-
-    pub fn str_val(&mut self, s: &str) -> Result<(), JsonError> {
-        self.comma()?;
-        self.write_escaped_str(s)?;
-        self.need_comma = true;
-        Ok(())
-    }
-
-    pub fn bool_val(&mut self, v: bool) -> Result<(), JsonError> {
-        self.comma()?;
-        self.push_bytes(if v { b"true" } else { b"false" })?;
-        self.need_comma = true;
-        Ok(())
-    }
-
-    pub fn u64_val(&mut self, v: u64) -> Result<(), JsonError> {
-        self.comma()?;
-        let mut tmp = heapless::String::<24>::new();
-        let _ = write!(tmp, "{v}");
-        self.push_bytes(tmp.as_bytes())?;
-        self.need_comma = true;
-        Ok(())
-    }
-
-    pub fn i64_val(&mut self, v: i64) -> Result<(), JsonError> {
-        self.comma()?;
-        let mut tmp = heapless::String::<24>::new();
-        let _ = write!(tmp, "{v}");
-        self.push_bytes(tmp.as_bytes())?;
-        self.need_comma = true;
-        Ok(())
-    }
-
-    pub fn null_val(&mut self) -> Result<(), JsonError> {
-        self.comma()?;
-        self.push_bytes(b"null")?;
-        self.need_comma = true;
-        Ok(())
-    }
-
-    fn write_escaped_str(&mut self, s: &str) -> Result<(), JsonError> {
-        self.push_byte(b'"')?;
-        for &b in s.as_bytes() {
-            match b {
-                b'"' => self.push_bytes(b"\\\"")?,
-                b'\\' => self.push_bytes(b"\\\\")?,
-                b'\n' => self.push_bytes(b"\\n")?,
-                b'\r' => self.push_bytes(b"\\r")?,
-                b'\t' => self.push_bytes(b"\\t")?,
-                0..=0x1f => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    self.push_bytes(&[
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[(b >> 4) as usize],
-                        HEX[(b & 0x0f) as usize],
-                    ])?;
-                }
-                _ => self.push_byte(b)?,
-            }
-        }
-        self.push_byte(b'"')
-    }
-}
-
+/// Pull-based JSON reader over an in-memory slice.
+///
+/// The reader is designed for walking a buffered control response field by
+/// field: callers open objects/arrays, iterate keys/elements, and read or skip
+/// values as needed. Unknown fields can be skipped without allocating.
 pub struct JsonReader<'a> {
     src: &'a [u8],
     pos: usize,
@@ -174,6 +23,7 @@ impl<'a> JsonReader<'a> {
         }
     }
 
+    /// Peeks at the next non-whitespace byte without consuming it.
     pub fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
         self.src.get(self.pos).copied()
@@ -191,6 +41,7 @@ impl<'a> JsonReader<'a> {
         }
     }
 
+    /// Consumes a `null` literal if present, returning whether one was found.
     pub fn is_null(&mut self) -> bool {
         self.skip_ws();
         if self.src[self.pos..].starts_with(b"null") {
@@ -205,6 +56,10 @@ impl<'a> JsonReader<'a> {
         self.expect_byte(b'{')
     }
 
+    /// Advances to the next key in the current object.
+    ///
+    /// Returns `Ok(None)` after consuming the closing `}`. `first` must start
+    /// as `true` for each object.
     pub fn next_object_key(&mut self, first: &mut bool) -> Result<Option<&'a str>, JsonError> {
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -224,6 +79,10 @@ impl<'a> JsonReader<'a> {
         self.expect_byte(b'[')
     }
 
+    /// Advances to the next element in the current array.
+    ///
+    /// Returns `Ok(false)` after consuming the closing `]`. `first` must start
+    /// as `true` for each array.
     pub fn next_array_elem(&mut self, first: &mut bool) -> Result<bool, JsonError> {
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -237,7 +96,10 @@ impl<'a> JsonReader<'a> {
         Ok(true)
     }
 
-    /// Reads a JSON string slice directly (valid when string contains no backslash escapes).
+    /// Reads a JSON string slice directly.
+    ///
+    /// The returned slice is only valid when the string contains no backslash
+    /// escapes; escaped strings are skipped over but returned verbatim.
     pub fn raw_string(&mut self) -> Result<&'a str, JsonError> {
         self.expect_byte(b'"')?;
         let start = self.pos;
@@ -258,7 +120,10 @@ impl<'a> JsonReader<'a> {
         Err(JsonError::UnexpectedEof)
     }
 
-    /// Reads a JSON string, unescaping common sequences into `out`.
+    /// Reads a JSON string, unescaping common sequences into a fixed-capacity
+    /// string.
+    ///
+    /// Characters that do not fit in `N` bytes are silently dropped.
     pub fn read_string<const N: usize>(&mut self) -> Result<heapless::String<N>, JsonError> {
         self.expect_byte(b'"')?;
         let mut out = heapless::String::<N>::new();
@@ -295,7 +160,7 @@ impl<'a> JsonReader<'a> {
                     let _ = out.push(ch);
                 }
                 _ => {
-                    // Push UTF-8 character.
+                    // Push a UTF-8 character.
                     let start = self.pos - 1;
                     let width = utf8_char_width(b);
                     if start + width > self.src.len() {
@@ -365,6 +230,7 @@ impl<'a> JsonReader<'a> {
         core::str::from_utf8(&self.src[start..self.pos]).map_err(|_| JsonError::InvalidNumber)
     }
 
+    /// Skips over the next JSON value, including nested objects and arrays.
     pub fn skip_value(&mut self) -> Result<(), JsonError> {
         self.skip_value_depth(0)
     }
@@ -429,6 +295,7 @@ fn utf8_char_width(first: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JsonWriter;
 
     #[test]
     fn writer_and_reader_round_trip() {

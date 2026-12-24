@@ -13,6 +13,7 @@ alloc = ["wg-proto/alloc", "managed/alloc"]
 std = ["alloc", "wg-proto/std", "managed/std"]
 
 [dependencies]
+tailbone-json.workspace = true
 wg-proto.workspace = true
 managed.workspace = true
 heapless.workspace = true
