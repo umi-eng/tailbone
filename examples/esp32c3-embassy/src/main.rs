@@ -168,16 +168,7 @@ async fn main(spawner: Spawner) -> ! {
     let station_config = WifiConfig::Station(
         StationConfig::default().with_ssid(ssid).with_password(password.into()),
     );
-
-    let radio_config = ControllerConfig::default()
-        .with_initial_config(station_config)
-        // Keep the WiFi dynamic buffers small so the boxed connect future and
-        // TLS handshake have heap headroom. The RX BA window must stay below
-        // the dynamic RX buffer count (and below twice the static RX count).
-        .with_static_rx_buf_num(6)
-        .with_dynamic_rx_buf_num(4)
-        .with_dynamic_tx_buf_num(4)
-        .with_rx_ba_win(3);
+    let radio_config = ControllerConfig::default().with_initial_config(station_config);
     let (controller, interfaces) =
         esp_radio::wifi::new(peripherals.WIFI, radio_config).expect("Wi-Fi init failed");
     let wifi_interface = interfaces.station;
