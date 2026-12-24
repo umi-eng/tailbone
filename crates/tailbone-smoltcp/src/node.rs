@@ -438,6 +438,8 @@ pub struct TailboneNode<
     os: heapless::String<32>,
     os_version: heapless::String<64>,
     ipn_version: heapless::String<32>,
+    peerapi_port: u16,
+    peerapi_ipv6: bool,
 }
 
 impl<
@@ -520,7 +522,9 @@ impl<
         let mut crypto = crypto.clone();
         let mut control =
             ControlClient::<S, C>::connect(connector, crypto.clone(), rng, cfg).await?;
-        let reg = control.register::<Conn::Error>(cfg, &mut crypto, None).await?;
+        let mut cfg_owned = (*cfg).clone();
+        cfg_owned.peerapi_ipv6 = cfg!(feature = "proto-ipv6");
+        let reg = control.register::<Conn::Error>(&cfg_owned, &mut crypto, None).await?;
         if !reg.error.is_empty() {
             return Ok(ControlConnect::Rejected(reg.error));
         }
@@ -633,6 +637,10 @@ impl<
         Clk: Clock,
         N: NodeStorage<Target = Self>,
     {
+        let mut cfg_owned = (*cfg).clone();
+        cfg_owned.peerapi_ipv6 = cfg!(feature = "proto-ipv6");
+        let cfg = &cfg_owned;
+
         let url = ControlUrl::parse(cfg.control_url)
             .ok_or(NodeError::Control(ControlClientError::InvalidUrl))?;
 
@@ -696,6 +704,8 @@ impl<
             os,
             os_version,
             ipn_version,
+            peerapi_port: cfg.peerapi_port,
+            peerapi_ipv6: cfg.peerapi_ipv6,
         });
 
         // Wait for the initial netmap containing our Tailscale IP + DERPMap + peers.
@@ -1271,6 +1281,8 @@ impl<
                 os_version: &self.os_version,
                 ipn_version: &self.ipn_version,
                 preferred_derp: self.preferred_derp,
+                peerapi_port: self.peerapi_port,
+                peerapi_ipv6: self.peerapi_ipv6,
             },
             &mut req_buf,
         ) else {
