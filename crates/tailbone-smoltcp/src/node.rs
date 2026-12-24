@@ -58,6 +58,8 @@ use wg_smoltcp::IngestResult;
 use wg_smoltcp::WgDevice;
 use wg_smoltcp::to_smoltcp_instant;
 
+use crate::tsmp::TsmpDevice;
+
 /// Outer UDP/DERP receive buffers. Above the 1488 B max WireGuard packet.
 const RX_BUF_SIZE: usize = 1536;
 
@@ -982,6 +984,12 @@ impl<
         self.pump_inner_and_timers(sockets, udp, clock, rng).await;
     }
 
+    fn poll_iface(&mut self, sockets: &mut SocketSet<'_>, now: wg_proto::Instant) {
+        let Self { iface, wg, .. } = self;
+        let mut dev = TsmpDevice::new(wg);
+        iface.poll(to_smoltcp_instant(now), &mut dev, sockets);
+    }
+
     async fn pump_inner_and_timers<U: UdpTransport, Clk: Clock>(
         &mut self,
         sockets: &mut SocketSet<'_>,
@@ -991,7 +999,7 @@ impl<
     ) {
         let now = clock.now();
         for _ in 0..8 {
-            self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
+            self.poll_iface(sockets, now);
             let mut progressed = false;
 
             if let Some((peer_idx, pkt)) = self.wg.take_tx() {
@@ -1181,7 +1189,7 @@ impl<
                         {
                             p.note_direct(src, now);
                         }
-                        self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
+                        self.poll_iface(sockets, now);
                     }
                     IngestResult::Keepalive { peer_idx } => {
                         if self.router.allow_direct
@@ -1238,7 +1246,7 @@ impl<
                         }
                     }
                     IngestResult::PacketReady { .. } => {
-                        self.iface.poll(to_smoltcp_instant(now), &mut self.wg, sockets);
+                        self.poll_iface(sockets, now);
                     }
                     IngestResult::Keepalive { .. } | IngestResult::Done => {}
                 }

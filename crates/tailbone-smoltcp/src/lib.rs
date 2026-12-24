@@ -10,6 +10,7 @@ pub mod smoltcp_net;
 pub mod std_net;
 #[cfg(feature = "tls")]
 pub mod std_tls;
+mod tsmp;
 
 pub use node::AuthPoll;
 pub use node::ControlConnect;
