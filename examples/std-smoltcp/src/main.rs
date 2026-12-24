@@ -13,8 +13,10 @@ use tailbone_proto::DiscoPrivate;
 use tailbone_proto::MachinePrivate;
 use tailbone_proto::NodePrivate;
 use tailbone_proto::PeerTable;
-use tailbone_smoltcp::NodeError;
+use tailbone_smoltcp::AuthPoll;
+use tailbone_smoltcp::ControlConnect;
 use tailbone_smoltcp::StdClock;
+use tailbone_smoltcp::StdIoError;
 use tailbone_smoltcp::StdRng;
 use tailbone_smoltcp::StdTlsConnector;
 use tailbone_smoltcp::StdTlsStream;
@@ -31,6 +33,7 @@ fn usage() -> ! {
     eprintln!(
         "Usage: std-smoltcp <control_url> <preauth_key> <hostname> [echo_port] [ping_ip:port]"
     );
+    eprintln!("\nPass '-' as the key for interactive browser login.");
     eprintln!(
         "\nCreate a key with: docker exec headscale headscale preauthkeys create --user 1 --reusable"
     );
@@ -85,24 +88,47 @@ async fn main(_spawner: Spawner) {
     let mut udp = StdUdpTransport::bind(SocketAddr::from(([0, 0, 0, 0], 0))).expect("bind udp");
     let clock = StdClock::new();
     let mut connector = StdTlsConnector::new();
-    let mut cfg = ClientConfig::new(
-        control_url,
-        hostname,
-        Auth::PreAuthKey(auth_key),
-        machine_key,
-        node_key,
-        disco_key,
-    );
+    let auth = if auth_key == "-" { Auth::Interactive } else { Auth::PreAuthKey(auth_key) };
+    let mut cfg = ClientConfig::new(control_url, hostname, auth, machine_key, node_key, disco_key);
     let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     cfg.os = "tailbone";
     cfg.os_version = &platform;
     cfg.ipn_version = concat!("tailbone-", env!("CARGO_PKG_VERSION"));
 
-    let mut node = match Node::connect(
+    let control = match Node::connect_control(&mut connector, &crypto, &mut rng, &cfg).await {
+        Ok(ControlConnect::Authorized(c)) => c,
+        Ok(ControlConnect::Rejected(msg)) => {
+            eprintln!("registration rejected: {msg}");
+            std::process::exit(1);
+        }
+        Ok(ControlConnect::Pending(mut pending)) => {
+            eprintln!("approve this node at: {}", pending.auth_url());
+            loop {
+                match pending.poll::<StdIoError>(&cfg, &mut crypto).await {
+                    Ok(AuthPoll::Pending) => clock.sleep(WgDuration::from_secs(2)).await,
+                    Ok(AuthPoll::Authorized(c)) => break c,
+                    Ok(AuthPoll::Rejected(msg)) => {
+                        eprintln!("registration rejected: {msg}");
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("poll auth: {e:?}");
+                        clock.sleep(WgDuration::from_secs(2)).await;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("connect to control plane: {e:?}");
+            std::process::exit(1);
+        }
+    };
+    let mut node = match Node::finish(
+        control,
         &mut connector,
         &mut udp,
         &clock,
-        SoftwareCrypto,
+        crypto,
         &mut rng,
         &cfg,
         tunnel,
@@ -111,14 +137,6 @@ async fn main(_spawner: Spawner) {
     .await
     {
         Ok(node) => node,
-        Err(NodeError::NeedsInteractiveAuth(url)) => {
-            eprintln!("node needs an interactive login, approve it at: {url}");
-            std::process::exit(1);
-        }
-        Err(NodeError::RegistrationRejected(msg)) => {
-            eprintln!("registration rejected: {msg}");
-            std::process::exit(1);
-        }
         Err(e) => {
             eprintln!("connect to control plane: {e:?}");
             std::process::exit(1);

@@ -24,19 +24,25 @@ the port, set `ESPFLASH_PORT=/dev/cu.usbmodem...` or pass `--port`.
 
 ## Run
 
-Create an auth key in the Tailscale admin console under **Settings → Keys**
-(a reusable key is convenient while iterating), then:
-
 ```sh
 cd examples/esp32c3-embassy
 WIFI_SSID="your-ssid" \
 WIFI_PASSWORD="your-password" \
-PREAUTH_KEY="tskey-auth-..." \
 HOSTNAME="esp32c3" \
 cargo run --release
 ```
 
 `CONTROL_URL` defaults to `https://controlplane.tailscale.com`.
+
+On boot the firmware prints a login URL to the serial console:
+
+```text
+Open this URL in a browser to log in: https://login.tailscale.com/a/...
+```
+
+Open it in a browser on another device and approve the node. The firmware polls
+the control server and continues once authorized. No auth key is embedded in
+the firmware.
 
 Note the `Connected as esp32c3: ip=Some(100.x.y.z), ...` line in the serial
 logs. That is the ESP32-C3's Tailscale IP.
@@ -44,6 +50,10 @@ logs. That is the ESP32-C3's Tailscale IP.
 Each boot generates fresh machine/node/disco keys, so every boot registers a
 new node on Tailscale; delete stale nodes from the admin console (or persist
 the keys in flash for a production device).
+
+`WIFI_PASSWORD` is still read at build time via `option_env!` and is therefore
+compiled into the firmware image; provision it from NVS/secure storage for
+production devices.
 
 ## Interact
 
