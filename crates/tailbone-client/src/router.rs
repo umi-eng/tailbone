@@ -253,6 +253,24 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
     }
 }
 
+fn is_routable(ip: core::net::IpAddr) -> bool {
+    match ip {
+        core::net::IpAddr::V4(v4) => {
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast())
+        }
+        core::net::IpAddr::V6(v6) => {
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast())
+        }
+    }
+}
+
 pub fn encode_src_addr(addr: SocketAddr, buf: &mut [u8; 18]) -> &[u8] {
     match addr {
         SocketAddr::V4(v4) => {
