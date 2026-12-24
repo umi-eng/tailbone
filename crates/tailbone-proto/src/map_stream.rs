@@ -1,6 +1,6 @@
 //! Incremental (push-based) parser for Tailscale `MapResponse` JSON.
 //!
-//! Unlike [`crate::json::JsonReader`], which needs the entire document in a
+//! Unlike [`tailbone_json::JsonReader`], which needs the entire document in a
 //! slice, this parser is fed arbitrary byte chunks and keeps all state
 //! internally. That lets a caller stream a map response straight from the
 //! transport without buffering the whole JSON document first.
@@ -8,7 +8,6 @@
 use crate::control::parse_cidr;
 use crate::control::parse_legacy_derp_region;
 use crate::endpoint::Endpoint;
-use crate::json::JsonError;
 use crate::key::DiscoPublic;
 use crate::key::NodePublic;
 use crate::netmap::DerpMap;
@@ -20,6 +19,7 @@ use crate::netmap::PeerPatch;
 use crate::netmap::SelfNode;
 use core::net::SocketAddr;
 use heapless::Vec;
+use tailbone_json::JsonError;
 
 const MAX_DEPTH: usize = 16;
 /// Capacity for decoded keys and string values. Known fields (keys, CIDRs,

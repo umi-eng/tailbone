@@ -1,6 +1,3 @@
-use crate::json::JsonError;
-use crate::json::JsonReader;
-use crate::json::JsonWriter;
 use crate::key::DiscoPublic;
 use crate::key::MachinePublic;
 use crate::key::NodePublic;
@@ -11,6 +8,9 @@ use core::fmt::Write as _;
 use core::net::IpAddr;
 use core::net::SocketAddr;
 use heapless::String;
+use tailbone_json::JsonError;
+use tailbone_json::JsonReader;
+use tailbone_json::JsonWriter;
 use wg_proto::AllowedIp;
 
 pub const DEFAULT_CAPABILITY_VERSION: u16 = 130;
