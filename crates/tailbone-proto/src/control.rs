@@ -243,8 +243,9 @@ pub fn parse_cidr(s: &str) -> Option<AllowedIp> {
     let (ip_str, prefix_str) = s.split_once('/')?;
     let prefix = prefix_str.parse::<u8>().ok()?;
     match ip_str.parse::<IpAddr>().ok()? {
-        IpAddr::V4(v4) => Some(AllowedIp::v4(v4, prefix)),
-        IpAddr::V6(v6) => Some(AllowedIp::v6(v6, prefix)),
+        IpAddr::V4(v4) if prefix <= 32 => Some(AllowedIp::v4(v4, prefix)),
+        IpAddr::V6(v6) if prefix <= 128 => Some(AllowedIp::v6(v6, prefix)),
+        _ => None,
     }
 }
 

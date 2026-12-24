@@ -78,8 +78,12 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
     /// Handles an incoming STUN response. Returns `Some(addr)` if a new self endpoint was learned.
     pub fn handle_stun(&mut self, pkt: &[u8]) -> Option<SocketAddr> {
         let (txid, addr) = stun::parse_binding_response(pkt)?;
-        if self.stun_txid == Some(txid) {
-            self.stun_txid = None;
+        if self.stun_txid != Some(txid) {
+            return None;
+        }
+        self.stun_txid = None;
+        if !is_routable(addr.ip()) {
+            return None;
         }
         if self.add_self_endpoint(addr) { Some(addr) } else { None }
     }
@@ -245,6 +249,24 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
                 Some((targets, ping_len))
             }
             _ => None,
+        }
+    }
+}
+
+fn is_routable(ip: core::net::IpAddr) -> bool {
+    match ip {
+        core::net::IpAddr::V4(v4) => {
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast())
+        }
+        core::net::IpAddr::V6(v6) => {
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast())
         }
     }
 }
