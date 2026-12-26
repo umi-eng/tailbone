@@ -123,7 +123,8 @@ impl<'a> JsonReader<'a> {
     /// Reads a JSON string, unescaping common sequences into a fixed-capacity
     /// string.
     ///
-    /// Characters that do not fit in `N` bytes are silently dropped.
+    /// Returns [`JsonError::BufferTooSmall`] if the decoded string does not fit
+    /// in `N` bytes.
     pub fn read_string<const N: usize>(&mut self) -> Result<heapless::String<N>, JsonError> {
         self.expect_byte(b'"')?;
         let mut out = heapless::String::<N>::new();
@@ -157,7 +158,7 @@ impl<'a> JsonReader<'a> {
                         }
                         _ => return Err(JsonError::InvalidEscape),
                     };
-                    let _ = out.push(ch);
+                    out.push(ch).map_err(|_| JsonError::BufferTooSmall)?;
                 }
                 _ => {
                     // Push a UTF-8 character.
@@ -169,7 +170,7 @@ impl<'a> JsonReader<'a> {
                     let s = core::str::from_utf8(&self.src[start..start + width])
                         .map_err(|_| JsonError::InvalidUtf8)?;
                     self.pos = start + width;
-                    let _ = out.push_str(s);
+                    out.push_str(s).map_err(|_| JsonError::BufferTooSmall)?;
                 }
             }
         }
@@ -443,9 +444,13 @@ mod tests {
     }
 
     #[test]
-    fn read_string_truncates_to_capacity() {
+    fn read_string_errors_on_overflow() {
         let mut r = JsonReader::new(br#""abcdef""#);
-        assert_eq!(r.read_string::<3>().unwrap().as_str(), "abc");
+        assert_eq!(r.read_string::<3>(), Err(JsonError::BufferTooSmall));
+
+        // Multi-byte characters that do not fit also error.
+        let mut r = JsonReader::new("\"héllo\"".as_bytes());
+        assert_eq!(r.read_string::<4>(), Err(JsonError::BufferTooSmall));
     }
 
     #[test]
