@@ -827,9 +827,8 @@ impl<const MAX_PEERS: usize, const MAX_IPS: usize, const MAX_EPS: usize, const M
                 }
             }
             Target::DerpHostName => {
-                // Matches `JsonReader::read_string`'s truncation into `String<64>`.
                 self.derp_node.host_name.clear();
-                let _ = self.derp_node.host_name.push_str(s);
+                self.derp_node.host_name.push_str(s).map_err(|_| JsonError::BufferTooSmall)?;
             }
             Target::DerpIpv4 => {
                 self.derp_node.ipv4 = s.parse().ok();
