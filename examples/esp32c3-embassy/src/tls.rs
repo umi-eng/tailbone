@@ -1,12 +1,18 @@
+use alloc::rc::Rc;
 use core::cell::Cell;
 use crate::net::EmbassyTcpStream;
 use crate::net::NetError;
 use crate::platform::EspRng;
 use embedded_tls::Aes128GcmSha256;
 use embedded_tls::Certificate;
+use embedded_tls::CertificateEntryRef;
+use embedded_tls::CertificateRef;
+use embedded_tls::CertificateVerifyRef;
 use embedded_tls::CryptoProvider;
 use embedded_tls::MaxFragmentLength;
 use embedded_tls::NoClock;
+use embedded_tls::TlsCipherSuite;
+use embedded_tls::TlsClock;
 use embedded_tls::TlsConfig;
 use embedded_tls::TlsConnection;
 use embedded_tls::TlsContext;
@@ -25,15 +31,192 @@ pub(crate) const TLS_WRITE_BUF_SIZE: usize = 1280;
 const TLS_CERT_SIZE: usize = 6144;
 const CA_CERT: &[u8] = include_bytes!("isrg-root-x1.der");
 
+/// Wraps `CertVerifier` to tolerate DERP's trailing self-signed key certificate.
+///
+/// DERP servers append a self-signed certificate whose SPKI is the DERP node
+/// key to the normal CA-signed chain. The stock verifier walks every entry and
+/// rejects that extra cert. This verifier first tries the chain as sent (the
+/// control server has no extra cert); if that fails, it retries without the
+/// trailing entry and records the extracted key so the DERP client can bind
+/// `FrameServerKey` to the TLS connection.
+struct DerpAwareVerifier<CipherSuite, Clock, const CERT_SIZE: usize>
+where
+    CipherSuite: TlsCipherSuite,
+    Clock: TlsClock,
+{
+    inner: CertVerifier<'static, CipherSuite, Clock, CERT_SIZE>,
+    server_key: Rc<Cell<Option<[u8; 32]>>>,
+}
+
+impl<CipherSuite, Clock, const CERT_SIZE: usize> TlsVerifier<CipherSuite>
+    for DerpAwareVerifier<CipherSuite, Clock, CERT_SIZE>
+where
+    CipherSuite: TlsCipherSuite,
+    Clock: TlsClock,
+{
+    fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
+        self.inner.set_hostname_verification(hostname)
+    }
+
+    fn verify_certificate(
+        &mut self,
+        transcript: &CipherSuite::Hash,
+        cert: CertificateRef,
+    ) -> Result<(), TlsError> {
+        let n = cert.entries.len();
+        let full = rebuild_cert(&cert.entries[..])?;
+        match self.inner.verify_certificate(transcript, full) {
+            Ok(()) => Ok(()),
+            Err(_) if n > 1 => {
+                let trimmed = rebuild_cert(&cert.entries[..n - 1])?;
+                self.inner.verify_certificate(transcript, trimmed)?;
+                if let CertificateEntryRef::X509(der) = &cert.entries[n - 1] {
+                    if let Some(key) = extract_ed25519_spki(der) {
+                        self.server_key.set(Some(key));
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn verify_signature(&mut self, verify: CertificateVerifyRef) -> Result<(), TlsError> {
+        self.inner.verify_signature(verify)
+    }
+}
+
+fn rebuild_cert<'a>(
+    entries: &[CertificateEntryRef<'a>],
+) -> Result<CertificateRef<'a>, TlsError> {
+    let mut out = CertificateRef::with_context(&[]);
+    for entry in entries {
+        match entry {
+            CertificateEntryRef::X509(bytes) => {
+                out.add(CertificateEntryRef::X509(*bytes))?;
+            }
+            CertificateEntryRef::RawPublicKey(bytes) => {
+                out.add(CertificateEntryRef::RawPublicKey(*bytes))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Minimal DER TLV reader for extracting the SPKI from an X.509 certificate.
+struct Der<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Der<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_tlv(&mut self) -> Option<(u8, &'a [u8])> {
+        let tag = *self.data.get(self.pos)?;
+        self.pos += 1;
+        let len = self.read_len()?;
+        let start = self.pos;
+        let end = start.checked_add(len)?;
+        let value = self.data.get(start..end)?;
+        self.pos = end;
+        Some((tag, value))
+    }
+
+    fn read_len(&mut self) -> Option<usize> {
+        let first = *self.data.get(self.pos)?;
+        self.pos += 1;
+        if first & 0x80 == 0 {
+            return Some(first as usize);
+        }
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for _ in 0..count {
+            let b = *self.data.get(self.pos)?;
+            self.pos += 1;
+            len = (len << 8) | b as usize;
+        }
+        Some(len)
+    }
+}
+
+/// Extract the 32-byte Ed25519 public key from a certificate's SPKI.
+fn extract_ed25519_spki(cert_der: &[u8]) -> Option<[u8; 32]> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (tag, cert_body) = Der::new(cert_der).read_tlv()?;
+    if tag != 0x30 {
+        return None;
+    }
+    // TBSCertificate ::= SEQUENCE { version [0] OPTIONAL, serialNumber, signature,
+    //                               issuer, validity, subject, subjectPublicKeyInfo, ... }
+    let (tag, tbs) = Der::new(cert_body).read_tlv()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut r = Der::new(tbs);
+    let (mut tag, _) = r.read_tlv()?;
+    if tag == 0xa0 {
+        // version present; advance to serialNumber
+        let (next, _) = r.read_tlv()?;
+        tag = next;
+    }
+    if tag != 0x02 {
+        return None; // serialNumber
+    }
+    // signature, issuer, validity, subject
+    for _ in 0..4 {
+        let (tag, _) = r.read_tlv()?;
+        if tag != 0x30 {
+            return None;
+        }
+    }
+    // subjectPublicKeyInfo
+    let (tag, spki) = r.read_tlv()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut sr = Der::new(spki);
+    // algorithm AlgorithmIdentifier
+    let (tag, alg) = sr.read_tlv()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut ar = Der::new(alg);
+    let (tag, oid) = ar.read_tlv()?;
+    // Ed25519 OID 1.3.101.112
+    if tag != 0x06 || oid != [0x2b, 0x65, 0x70].as_slice() {
+        return None;
+    }
+    // subjectPublicKey BIT STRING
+    let (tag, bits) = sr.read_tlv()?;
+    if tag != 0x03 || bits.len() != 33 || bits[0] != 0 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bits[1..]);
+    Some(key)
+}
+
 /// TLS provider that verifies the server chain against ISRG Root X1.
 struct TlsProvider {
     rng: EspRng,
-    verifier: CertVerifier<'static, Aes128GcmSha256, NoClock, TLS_CERT_SIZE>,
+    verifier: DerpAwareVerifier<Aes128GcmSha256, NoClock, TLS_CERT_SIZE>,
 }
 
 impl TlsProvider {
-    fn new() -> Self {
-        Self { rng: EspRng::new(), verifier: CertVerifier::new(Certificate::X509(CA_CERT)) }
+    fn new(server_key: Rc<Cell<Option<[u8; 32]>>>) -> Self {
+        Self {
+            rng: EspRng::new(),
+            verifier: DerpAwareVerifier {
+                inner: CertVerifier::new(Certificate::X509(CA_CERT)),
+                server_key,
+            },
+        }
     }
 }
 
@@ -187,6 +370,7 @@ impl embedded_io_async::Write for PrefetchTcpStream {
 /// Cancel-safe TLS stream.
 pub(crate) struct TlsStream {
     tls: TlsConnection<'static, PrefetchTcpStream, Aes128GcmSha256>,
+    server_key: Rc<Cell<Option<[u8; 32]>>>,
 }
 
 impl TlsStream {
@@ -196,7 +380,10 @@ impl TlsStream {
         write_buf: &'static mut [u8],
     ) -> Self {
         let transport = PrefetchTcpStream::new(tcp);
-        Self { tls: TlsConnection::new(transport, read_buf, write_buf) }
+        Self {
+            tls: TlsConnection::new(transport, read_buf, write_buf),
+            server_key: Rc::new(Cell::new(None)),
+        }
     }
 
     pub(crate) async fn open(&mut self, host: &str) -> Result<(), TlsError> {
@@ -209,7 +396,16 @@ impl TlsStream {
         let config = TlsConfig::new()
             .with_server_name(host)
             .with_max_fragment_length(MaxFragmentLength::Bits12);
-        self.tls.open(TlsContext::new(&config, TlsProvider::new())).await
+        let provider = TlsProvider::new(self.server_key.clone());
+        self.tls.open(TlsContext::new(&config, provider)).await
+    }
+
+    /// DERP server key extracted from the TLS chain's trailing self-signed
+    /// certificate, if present. Used to bind `FrameServerKey` to the TLS
+    /// connection.
+    #[allow(dead_code)]
+    pub(crate) fn server_key(&self) -> Option<[u8; 32]> {
+        self.server_key.get()
     }
 }
 

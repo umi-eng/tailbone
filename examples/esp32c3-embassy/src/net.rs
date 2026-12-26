@@ -190,6 +190,19 @@ pub(crate) enum EmbassyStream {
     Tls(Box<TlsStream>),
 }
 
+impl EmbassyStream {
+    /// DERP server key extracted from the TLS chain's trailing self-signed
+    /// certificate, if present. Used to bind `FrameServerKey` to the TLS
+    /// connection.
+    #[allow(dead_code)]
+    pub(crate) fn server_key(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(stream) => stream.server_key(),
+        }
+    }
+}
+
 impl embedded_io_async::ErrorType for EmbassyStream {
     type Error = NetError;
 }
