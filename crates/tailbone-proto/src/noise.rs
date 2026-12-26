@@ -71,7 +71,7 @@ impl SymState {
         pub_key: &[u8; 32],
     ) -> Result<[u8; 32], NoiseError> {
         let mut shared = crypto.dh(priv_key, pub_key)?;
-        let (ck, k) = hkdf2(crypto, &self.ck, &shared);
+        let (ck, k) = hkdf2(crypto, &self.ck, &shared)?;
         shared.zeroize();
         self.ck = ck;
         Ok(k)
@@ -108,7 +108,7 @@ impl SymState {
         Ok(())
     }
 
-    fn split<C: Crypto>(&self, crypto: &mut C) -> ([u8; 32], [u8; 32]) {
+    fn split<C: Crypto>(&self, crypto: &mut C) -> Result<([u8; 32], [u8; 32]), NoiseError> {
         hkdf2(crypto, &self.ck, &[])
     }
 }
@@ -183,7 +183,7 @@ impl HandshakeClient {
         k.zeroize();
         res?;
 
-        let (tx_key, rx_key) = self.state.split(crypto);
+        let (tx_key, rx_key) = self.state.split(crypto)?;
         Ok(NoiseSession {
             tx_key,
             rx_key,
@@ -290,8 +290,16 @@ fn be_nonce(counter: u64) -> [u8; 12] {
     n
 }
 
-fn hmac_blake2s<C: Crypto>(crypto: &mut C, key: &[u8], inputs: &[&[u8]]) -> [u8; 32] {
+fn hmac_blake2s<C: Crypto>(
+    crypto: &mut C,
+    key: &[u8],
+    inputs: &[&[u8]],
+) -> Result<[u8; 32], NoiseError> {
     const BLOCK: usize = 64;
+    const MAX_INPUTS: usize = 8;
+    if inputs.len() > MAX_INPUTS {
+        return Err(NoiseError::BadLength);
+    }
     let mut kb = [0u8; BLOCK];
     if key.len() <= BLOCK {
         kb[..key.len()].copy_from_slice(key);
@@ -304,7 +312,7 @@ fn hmac_blake2s<C: Crypto>(crypto: &mut C, key: &[u8], inputs: &[&[u8]]) -> [u8;
         ipad[i] ^= kb[i];
         opad[i] ^= kb[i];
     }
-    let mut inner: [&[u8]; 4] = [&[]; 4];
+    let mut inner: [&[u8]; MAX_INPUTS + 1] = [&[]; MAX_INPUTS + 1];
     inner[0] = &ipad;
     for (i, s) in inputs.iter().enumerate() {
         inner[i + 1] = s;
@@ -314,15 +322,19 @@ fn hmac_blake2s<C: Crypto>(crypto: &mut C, key: &[u8], inputs: &[&[u8]]) -> [u8;
     kb.zeroize();
     ipad.zeroize();
     opad.zeroize();
-    out
+    Ok(out)
 }
 
-fn hkdf2<C: Crypto>(crypto: &mut C, salt: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let mut prk = hmac_blake2s(crypto, salt, &[ikm]);
-    let t1 = hmac_blake2s(crypto, &prk, &[&[0x01]]);
-    let t2 = hmac_blake2s(crypto, &prk, &[&t1, &[0x02]]);
+fn hkdf2<C: Crypto>(
+    crypto: &mut C,
+    salt: &[u8; 32],
+    ikm: &[u8],
+) -> Result<([u8; 32], [u8; 32]), NoiseError> {
+    let mut prk = hmac_blake2s(crypto, salt, &[ikm])?;
+    let t1 = hmac_blake2s(crypto, &prk, &[&[0x01]])?;
+    let t2 = hmac_blake2s(crypto, &prk, &[&t1, &[0x02]])?;
     prk.zeroize();
-    (t1, t2)
+    Ok((t1, t2))
 }
 
 pub fn base64_encode<'a>(input: &[u8], out: &'a mut [u8]) -> Option<&'a str> {
@@ -402,7 +414,7 @@ mod tests {
         let k = state.mix_dh(crypto, srv_eph.as_bytes(), &cli_static)?;
         state.encrypt_and_hash(crypto, &k, &[], &mut resp[35..51])?;
 
-        let (c1, c2) = state.split(crypto);
+        let (c1, c2) = state.split(crypto)?;
         Ok((
             NoiseSession {
                 tx_key: c2,
