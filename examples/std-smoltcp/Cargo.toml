@@ -11,7 +11,6 @@ tailbone-proto = { workspace = true, features = ["std", "software-crypto"] }
 tailbone-client = { workspace = true, features = ["std", "software-crypto"] }
 tailbone-smoltcp = { workspace = true, features = ["std", "software-crypto", "proto-ipv4", "tls"] }
 wg-proto = { workspace = true, features = ["std", "software-crypto"] }
-wg-smoltcp = { workspace = true, features = ["std", "software-crypto", "proto-ipv4"] }
 smoltcp = { workspace = true, features = [
   "std",
   "medium-ip",
@@ -21,5 +20,3 @@ smoltcp = { workspace = true, features = [
   "auto-icmp-echo-reply",
 ] }
 embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
-embassy-time = { workspace = true, features = ["std", "generic-queue-8"] }
-embassy-futures.workspace = true
