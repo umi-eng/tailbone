@@ -15,7 +15,6 @@ mod platform;
 mod tls;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::future::Future;
 use core::net::IpAddr;
 use core::net::Ipv4Addr;
@@ -47,6 +46,7 @@ use log::info;
 use log::warn;
 use rand_core::RngCore;
 use smoltcp::iface::SocketSet;
+use smoltcp::iface::SocketStorage;
 use smoltcp::socket::tcp as smol_tcp;
 use smoltcp::socket::tcp::SocketBuffer as TcpBuffer;
 use smoltcp::socket::udp as smol_udp;
@@ -428,7 +428,8 @@ async fn main(spawner: Spawner) -> ! {
         smol_tcp::Socket::new(TcpBuffer::new(&mut tcp_rx[..]), TcpBuffer::new(&mut tcp_tx[..]));
     inner_tcp.listen(80).unwrap();
 
-    let mut sockets = SocketSet::new(Vec::new());
+    let mut socket_storage = [SocketStorage::EMPTY; 2];
+    let mut sockets = SocketSet::new(&mut socket_storage[..]);
     let udp_handle = sockets.add(inner_udp);
     let tcp_handle = sockets.add(inner_tcp);
 
