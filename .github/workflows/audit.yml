@@ -1,0 +1,39 @@
+name: Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Advisories are published against unchanged dependencies, so audit on a
+  # schedule as well.
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit
+
+      - name: Audit workspace lockfile
+        run: cargo audit
+
+      # Outside the workspace, with its own lockfile.
+      - name: Audit esp32c3-embassy example lockfile
+        run: cargo audit --file examples/esp32c3-embassy/Cargo.lock
