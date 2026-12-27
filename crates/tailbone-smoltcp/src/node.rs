@@ -211,6 +211,7 @@ impl<T> core::ops::DerefMut for InlineNode<T> {
 }
 
 impl<T> NodeStorage for InlineNode<T> {
+    #[inline(always)]
     fn from_node(node: T) -> Self {
         Self(node)
     }
@@ -237,6 +238,7 @@ impl<T> core::ops::DerefMut for BoxedNode<T> {
 
 #[cfg(feature = "alloc")]
 impl<T> NodeStorage for BoxedNode<T> {
+    #[inline(always)]
     fn from_node(node: T) -> Self {
         Self(Box::new(node))
     }
@@ -430,10 +432,6 @@ pub struct TailboneNode<
     udp_rx_buf: [u8; RX_BUF_SIZE],
     derp_rx_buf: [u8; RX_BUF_SIZE],
     preferred_derp: u16,
-    derp_tls_override: Option<bool>,
-    control_host: heapless::String<64>,
-    control_port: u16,
-    control_tls: bool,
     capability_version: u16,
     hostname: heapless::String<64>,
     os: heapless::String<32>,
@@ -620,6 +618,109 @@ impl<
         .await
     }
 
+    /// Constructs the node out of line so its large temporary does not get
+    /// stored in the `finish_inner` future's state (which would inflate the
+    /// future and the caller's stack frame).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn build(
+        wg: WgDevice<'a, C, MTU, BUF_SIZE, REPLAY_WORDS>,
+        iface: Interface,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+        router: MagicRouter<MAX_EPS>,
+        control: ControlClient<S, C>,
+        node_priv: NodePrivate,
+        disco_priv: DiscoPrivate,
+        capability_version: u16,
+        hostname: heapless::String<64>,
+        os: heapless::String<32>,
+        os_version: heapless::String<64>,
+        ipn_version: heapless::String<32>,
+        peerapi_port: u16,
+        peerapi_ipv6: bool,
+        derp: Option<DerpClient<S>>,
+        preferred_derp: u16,
+        self_node: SelfNode,
+        derp_map: DerpMap<MAX_REGIONS>,
+        map_parser: MapStreamParser<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
+    ) -> Self {
+        Self {
+            wg,
+            iface,
+            peers,
+            router,
+            control,
+            derp,
+            derp_map,
+            self_node,
+            node_priv,
+            disco_priv,
+            map_parser,
+            udp_rx_buf: [0u8; RX_BUF_SIZE],
+            derp_rx_buf: [0u8; RX_BUF_SIZE],
+            preferred_derp,
+            capability_version,
+            hostname,
+            os,
+            os_version,
+            ipn_version,
+            peerapi_port,
+            peerapi_ipv6,
+        }
+    }
+
+    /// Builds and stores the node out of line so the large `Self` return slot
+    /// does not inflate the `finish_inner` poll frame while the DERP handshake
+    /// is in progress.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn build_node<N>(
+        wg: WgDevice<'a, C, MTU, BUF_SIZE, REPLAY_WORDS>,
+        iface: Interface,
+        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+        router: MagicRouter<MAX_EPS>,
+        control: ControlClient<S, C>,
+        node_priv: NodePrivate,
+        disco_priv: DiscoPrivate,
+        capability_version: u16,
+        hostname: heapless::String<64>,
+        os: heapless::String<32>,
+        os_version: heapless::String<64>,
+        ipn_version: heapless::String<32>,
+        peerapi_port: u16,
+        peerapi_ipv6: bool,
+        derp: Option<DerpClient<S>>,
+        preferred_derp: u16,
+        self_node: SelfNode,
+        derp_map: DerpMap<MAX_REGIONS>,
+        map_parser: MapStreamParser<MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>,
+    ) -> N
+    where
+        N: NodeStorage<Target = Self>,
+    {
+        N::from_node(Self::build(
+            wg,
+            iface,
+            peers,
+            router,
+            control,
+            node_priv,
+            disco_priv,
+            capability_version,
+            hostname,
+            os,
+            os_version,
+            ipn_version,
+            peerapi_port,
+            peerapi_ipv6,
+            derp,
+            preferred_derp,
+            self_node,
+            derp_map,
+            map_parser,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     async fn finish_inner<N, Conn, U, Clk>(
         mut control: ControlClient<S, C>,
@@ -630,7 +731,7 @@ impl<
         rng: &mut impl Random,
         cfg: &ClientConfig<'_>,
         tunnel: Tunnel<'a, C, REPLAY_WORDS>,
-        peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
+        mut peers: PeerTable<'a, MAX_PEERS, MAX_EPS>,
     ) -> Result<N, NodeError<Conn::Error, S::Error, U::Error>>
     where
         Conn: TcpConnector<Stream = S>,
@@ -664,13 +765,13 @@ impl<
             .await?;
 
         let mut wg = WgDevice::new(tunnel);
-        let iface = Interface::new(
+        let mut iface = Interface::new(
             IfaceConfig::new(HardwareAddress::Ip),
             &mut wg,
             to_smoltcp_instant(clock.now()),
         );
 
-        let mut control_host = heapless::String::new();
+        let mut control_host: heapless::String<64> = heapless::String::new();
         let _ = control_host.push_str(url.host);
         let mut hostname = heapless::String::new();
         let _ = hostname.push_str(cfg.hostname);
@@ -681,55 +782,32 @@ impl<
         let mut ipn_version = heapless::String::new();
         let _ = ipn_version.push_str(cfg.ipn_version);
 
-        let mut node = N::from_node(Self {
-            wg,
-            iface,
-            peers,
-            router,
-            control,
-            derp: None,
-            derp_map: DerpMap::default(),
-            self_node: SelfNode::default(),
-            node_priv: cfg.node_key.clone(),
-            disco_priv: cfg.disco_key.clone(),
-            map_parser: MapStreamParser::new(),
-            udp_rx_buf: [0u8; RX_BUF_SIZE],
-            derp_rx_buf: [0u8; RX_BUF_SIZE],
-            preferred_derp: 0,
-            derp_tls_override: cfg.derp_tls_override,
-            control_host,
-            control_port: url.port,
-            control_tls: url.tls,
-            capability_version: cfg.capability_version,
-            hostname,
-            os,
-            os_version,
-            ipn_version,
-            peerapi_port: cfg.peerapi_port,
-            peerapi_ipv6: cfg.peerapi_ipv6,
-        });
+        let node_priv = cfg.node_key.clone();
+        let disco_priv = cfg.disco_key.clone();
+        let mut self_node = SelfNode::default();
+        let mut derp_map = DerpMap::default();
+        let mut map_parser = MapStreamParser::new();
 
         // Wait for the initial netmap containing our Tailscale IP + DERPMap + peers.
         loop {
             {
-                let node = &mut *node;
                 let mut sink = NodeMapSink::new(
-                    &mut node.peers,
-                    &mut node.wg,
-                    &mut node.iface,
-                    &node.node_priv,
-                    &node.disco_priv,
-                    &mut node.self_node,
-                    &mut node.derp_map,
+                    &mut peers,
+                    &mut wg,
+                    &mut iface,
+                    &node_priv,
+                    &disco_priv,
+                    &mut self_node,
+                    &mut derp_map,
                 );
-                node.control
+                control
                     .next_map_into::<Conn::Error, MAX_PEERS, MAX_IPS, MAX_EPS, MAX_REGIONS>(
-                        &mut node.map_parser,
+                        &mut map_parser,
                         &mut sink,
                     )
                     .await?;
             }
-            if node.self_node.id != 0 || !node.self_node.addresses.is_empty() {
+            if self_node.id != 0 || !self_node.addresses.is_empty() {
                 break;
             }
         }
@@ -738,26 +816,80 @@ impl<
         // request includes them, but some control servers only apply endpoint
         // updates from a non-streaming map request.
         if cfg.allow_direct {
-            let node = &mut *node;
-            let endpoints = node.router.self_endpoints.clone();
-            let preferred_derp = node.preferred_derp;
-            let res = node
-                .control
-                .send_endpoint_update::<Conn::Error>(cfg, &mut crypto, &endpoints, preferred_derp)
-                .await;
+            let endpoints = router.self_endpoints.clone();
+            let res =
+                control.send_endpoint_update::<Conn::Error>(cfg, &mut crypto, &endpoints, 0).await;
             debug!("initial endpoint update: {:?}", res);
         }
 
-        // Connect to home/first DERP region if enabled.
+        // Connect to home/first DERP region if enabled. This happens before the
+        // node is boxed so the node allocation is not live alongside the TLS
+        // handshake futures, which would exhaust the heap on constrained targets.
+        let mut derp = None;
+        let mut preferred_derp = 0u16;
         if cfg.allow_derp {
             // The DERP connect future embeds the TLS handshake future (~29 KiB on
             // constrained targets); box it so it does not inflate the connect
             // future when DERP is compiled in but unused.
             #[cfg(feature = "alloc")]
-            Box::pin(node.ensure_derp_connected(connector, &mut crypto, rng, cfg)).await;
+            let connected = Box::pin(Self::connect_derp(
+                connector,
+                &mut crypto,
+                rng,
+                cfg,
+                &self_node,
+                &derp_map,
+                url.tls,
+                &control_host,
+                url.port,
+                &node_priv,
+                &router.self_endpoints,
+                &mut control,
+            ))
+            .await;
             #[cfg(not(feature = "alloc"))]
-            node.ensure_derp_connected(connector, &mut crypto, rng, cfg).await;
+            let connected = Self::connect_derp(
+                connector,
+                &mut crypto,
+                rng,
+                cfg,
+                &self_node,
+                &derp_map,
+                url.tls,
+                &control_host,
+                url.port,
+                &node_priv,
+                &router.self_endpoints,
+                &mut control,
+            )
+            .await;
+            if let Some((client, region_id)) = connected {
+                derp = Some(client);
+                preferred_derp = region_id;
+            }
         }
+
+        let mut node = Self::build_node::<N>(
+            wg,
+            iface,
+            peers,
+            router,
+            control,
+            node_priv,
+            disco_priv,
+            cfg.capability_version,
+            hostname,
+            os,
+            os_version,
+            ipn_version,
+            cfg.peerapi_port,
+            cfg.peerapi_ipv6,
+            derp,
+            preferred_derp,
+            self_node,
+            derp_map,
+            map_parser,
+        );
 
         // Send an initial STUN probe if direct UDP is enabled and a STUN node exists.
         if cfg.allow_direct {
@@ -767,41 +899,41 @@ impl<
         Ok(node)
     }
 
-    async fn ensure_derp_connected<Conn>(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_derp<Conn>(
         connector: &mut Conn,
         crypto: &mut C,
         rng: &mut impl Random,
         cfg: &ClientConfig<'_>,
-    ) where
+        self_node: &SelfNode,
+        derp_map: &DerpMap<MAX_REGIONS>,
+        control_tls: bool,
+        control_host: &str,
+        control_port: u16,
+        node_priv: &NodePrivate,
+        self_endpoints: &[SocketAddr],
+        control: &mut ControlClient<S, C>,
+    ) -> Option<(DerpClient<S>, u16)>
+    where
         Conn: TcpConnector<Stream = S>,
     {
-        if self.derp.is_some() {
-            return;
-        }
-        let target = if self.self_node.home_derp != 0 {
-            self.derp_map.find_region(self.self_node.home_derp)
-        } else {
-            None
-        }
-        .or_else(|| self.derp_map.first_derp_region())
-        .cloned();
+        let target =
+            if self_node.home_derp != 0 { derp_map.find_region(self_node.home_derp) } else { None }
+                .or_else(|| derp_map.first_derp_region())
+                .cloned();
 
-        let Some(region) = target else {
-            return;
-        };
+        let region = target?;
         let host = region.node.host_name.as_str();
         let port = region.node.effective_derp_port();
-        let tls = self.derp_tls_override.unwrap_or_else(|| {
-            if !self.control_tls && host == self.control_host.as_str() && port == self.control_port
-            {
+        let tls = cfg.derp_tls_override.unwrap_or_else(|| {
+            if !control_tls && host == control_host && port == control_port {
                 false
             } else {
                 port != 80
             }
         });
 
-        if let Ok(client) = DerpClient::connect(
+        let client = DerpClient::connect(
             connector,
             crypto,
             rng,
@@ -809,22 +941,16 @@ impl<
             host,
             port,
             tls,
-            &self.node_priv,
+            node_priv,
         )
         .await
-        {
-            self.preferred_derp = region.region_id;
-            self.derp = Some(client);
-            let _ = self
-                .control
-                .send_endpoint_update::<Conn::Error>(
-                    cfg,
-                    crypto,
-                    &self.router.self_endpoints,
-                    self.preferred_derp,
-                )
-                .await;
-        }
+        .ok()?;
+
+        let _ = control
+            .send_endpoint_update::<Conn::Error>(cfg, crypto, self_endpoints, region.region_id)
+            .await;
+
+        Some((client, region.region_id))
     }
 
     async fn send_stun_probe<U: UdpTransport>(&mut self, udp: &mut U, rng: &mut impl Random) {

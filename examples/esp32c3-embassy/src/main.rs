@@ -14,10 +14,13 @@ mod net;
 mod platform;
 mod tls;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::future::Future;
 use core::net::IpAddr;
 use core::net::Ipv4Addr;
 use core::net::SocketAddr;
+use core::pin::Pin;
 use embassy_executor::Spawner;
 use embassy_net::Config as NetConfig;
 use embassy_net::Runner;
@@ -52,6 +55,8 @@ use smoltcp::socket::udp::PacketMetadata;
 use static_cell::StaticCell;
 use tailbone_client::Auth;
 use tailbone_client::ClientConfig;
+use tailbone_client::ControlClient;
+use tailbone_client::ControlClientError;
 use tailbone_proto::Clock;
 use tailbone_proto::DiscoPrivate;
 use tailbone_proto::MachinePrivate;
@@ -60,6 +65,7 @@ use tailbone_proto::NodePrivate;
 use tailbone_proto::PeerTable;
 use tailbone_smoltcp::AuthPoll;
 use tailbone_smoltcp::ControlConnect;
+use tailbone_smoltcp::NodeError;
 use tailbone_smoltcp::TailboneNode;
 use wg_proto::AllowedIp;
 use wg_proto::Duration as WgDuration;
@@ -71,6 +77,7 @@ use wg_proto::Tunnel;
 use crate::net::EmbassyStream;
 use crate::net::EmbassyTcpConnector;
 use crate::net::EmbassyUdp;
+use crate::net::MAX_CONNECTIONS;
 use crate::net::NetError;
 use crate::net::OUTER_UDP_PORT;
 use crate::platform::EmbassyClock;
@@ -94,6 +101,14 @@ fn log_heap(stage: &str) {
         available / 1024,
         total / 1024,
     );
+}
+
+/// Splits a static array of buffers into one mutable slice per connection.
+fn split_buffers<const N: usize>(
+    buffers: &'static mut [[u8; N]; MAX_CONNECTIONS],
+) -> [&'static mut [u8]; MAX_CONNECTIONS] {
+    let (first, second) = buffers.split_at_mut(1);
+    [&mut first[0][..], &mut second[0][..]]
 }
 
 const MAX_PEERS: usize = 8;
@@ -123,6 +138,65 @@ type Node = TailboneNode<
     REPLAY_WORDS,
 >;
 
+/// Constructs and boxes the control-connect future out of line so its large
+/// temporary does not inflate the main task's poll frame.
+#[inline(never)]
+fn connect_control_boxed<'a, 'b>(
+    connector: &'a mut EmbassyTcpConnector,
+    crypto: &'a SoftwareCrypto,
+    rng: &'a mut EspRng,
+    cfg: &'a ClientConfig<'b>,
+) -> Pin<
+    Box<
+        impl Future<
+            Output = Result<
+                ControlConnect<EmbassyStream, SoftwareCrypto>,
+                ControlClientError<NetError, NetError>,
+            >,
+        > + 'a,
+    >,
+> {
+    Box::pin(Node::connect_control(connector, crypto, rng, cfg))
+}
+
+/// Initializes the peer table and static peer slots out of line so the large
+/// `[Peer; MAX_PEERS]` temporary does not inflate the main task's poll frame.
+#[inline(never)]
+fn init_peers(
+    crypto: &mut SoftwareCrypto,
+    node_key: &NodePrivate,
+    allowed_pool: &'static mut [[AllowedIp; MAX_IPS]; MAX_PEERS],
+    wg_peers: &'static StaticCell<[Peer<'static, REPLAY_WORDS>; MAX_PEERS]>,
+) -> (PeerTable<'static, MAX_PEERS, MAX_EPS>, &'static mut [Peer<'static, REPLAY_WORDS>]) {
+    let (peers, peers_arr) = PeerTable::<MAX_PEERS, MAX_EPS>::init_borrowed::<
+        _,
+        MAX_IPS,
+        REPLAY_WORDS,
+    >(crypto, node_key, allowed_pool, Some(WgDuration::from_secs(25)))
+    .expect("init peer slots");
+    let wg_peers = wg_peers.init(peers_arr);
+    (peers, &mut wg_peers[..])
+}
+
+/// Constructs and boxes the node-finish future out of line so its large
+/// temporary does not inflate the main task's poll frame.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn finish_boxed_future<'a, 'b>(
+    control: ControlClient<EmbassyStream, SoftwareCrypto>,
+    connector: &'a mut EmbassyTcpConnector,
+    udp: &'a mut EmbassyUdp,
+    clock: &'a EmbassyClock,
+    crypto: SoftwareCrypto,
+    rng: &'a mut EspRng,
+    cfg: &'a ClientConfig<'b>,
+    tunnel: Tunnel<'static, SoftwareCrypto, REPLAY_WORDS>,
+    peers: PeerTable<'static, MAX_PEERS, MAX_EPS>,
+) -> Pin<Box<impl Future<Output = Result<Box<Node>, NodeError<NetError, NetError, NetError>>> + 'a>>
+{
+    Box::pin(Node::finish_boxed(control, connector, udp, clock, crypto, rng, cfg, tunnel, peers))
+}
+
 #[embassy_executor::task]
 async fn wifi_connection(mut controller: WifiController<'static>) {
     loop {
@@ -148,8 +222,12 @@ async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
+    // Wi-Fi station uses ~47-57 KiB of heap, and the control + DERP TLS
+    // handshakes and boxed node/futures need ~60 KiB more, plus RSA
+    // verification and Wi-Fi's dynamic RX buffers. The linker gives leftover
+    // DRAM to the main stack, which needs ~118 KiB for the TLS handshake.
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 32 * 1024);
+    esp_alloc::heap_allocator!(size: 64 * 1024);
     log_heap("init");
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -168,14 +246,26 @@ async fn main(spawner: Spawner) -> ! {
     let station_config = WifiConfig::Station(
         StationConfig::default().with_ssid(ssid).with_password(password.into()),
     );
-    let radio_config = ControllerConfig::default().with_initial_config(station_config);
+    // Trim Wi-Fi's heap footprint: the default 10 static RX buffers (~1.6 KiB
+    // each) plus AMPDU buffers leave too little heap for the control + DERP TLS
+    // connections and the boxed TailboneNode. Dynamic RX buffers are allocated
+    // from the heap on demand, so cap them to bound the peak during TLS
+    // handshakes.
+    let radio_config = ControllerConfig::default()
+        .with_initial_config(station_config)
+        .with_static_rx_buf_num(4)
+        .with_dynamic_rx_buf_num(4)
+        .with_rx_ba_win(4)
+        .with_ampdu_rx_enable(false)
+        .with_ampdu_tx_enable(false);
     let (controller, interfaces) =
         esp_radio::wifi::new(peripherals.WIFI, radio_config).expect("Wi-Fi init failed");
     let wifi_interface = interfaces.station;
 
     let seed = rng.next_u64();
 
-    static RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+    // Sockets: DNS + DHCP + outer UDP + one TCP per connection (control, DERP).
+    static RESOURCES: StaticCell<StackResources<5>> = StaticCell::new();
     let (stack, runner) = embassy_net::new(
         wifi_interface,
         NetConfig::dhcpv4(Default::default()),
@@ -206,17 +296,21 @@ async fn main(spawner: Spawner) -> ! {
     outer_udp.bind(OUTER_UDP_PORT).expect("bind outer UDP");
     let mut udp = EmbassyUdp::new(outer_udp, SocketAddr::new(IpAddr::V4(local_ip), OUTER_UDP_PORT));
 
-    // TCP socket and TLS record buffers for the control connection.
-    static TCP_RX: StaticCell<[u8; TCP_BUF_SIZE]> = StaticCell::new();
-    static TCP_TX: StaticCell<[u8; TCP_BUF_SIZE]> = StaticCell::new();
-    static TLS_READ: StaticCell<[u8; TLS_READ_BUF_SIZE]> = StaticCell::new();
-    static TLS_WRITE: StaticCell<[u8; TLS_WRITE_BUF_SIZE]> = StaticCell::new();
+    // TCP sockets and TLS record buffers for the control and DERP connections.
+    static TCP_RX: StaticCell<[[u8; TCP_BUF_SIZE]; MAX_CONNECTIONS]> = StaticCell::new();
+    static TCP_TX: StaticCell<[[u8; TCP_BUF_SIZE]; MAX_CONNECTIONS]> = StaticCell::new();
+    static TLS_READ: StaticCell<[[u8; TLS_READ_BUF_SIZE]; MAX_CONNECTIONS]> = StaticCell::new();
+    static TLS_WRITE: StaticCell<[[u8; TLS_WRITE_BUF_SIZE]; MAX_CONNECTIONS]> = StaticCell::new();
+    let tcp_rx = TCP_RX.init([[0u8; TCP_BUF_SIZE]; MAX_CONNECTIONS]);
+    let tcp_tx = TCP_TX.init([[0u8; TCP_BUF_SIZE]; MAX_CONNECTIONS]);
+    let tls_read = TLS_READ.init([[0u8; TLS_READ_BUF_SIZE]; MAX_CONNECTIONS]);
+    let tls_write = TLS_WRITE.init([[0u8; TLS_WRITE_BUF_SIZE]; MAX_CONNECTIONS]);
     let mut connector = EmbassyTcpConnector::new(
         stack,
-        TCP_RX.init([0u8; TCP_BUF_SIZE]),
-        TCP_TX.init([0u8; TCP_BUF_SIZE]),
-        TLS_READ.init([0u8; TLS_READ_BUF_SIZE]),
-        TLS_WRITE.init([0u8; TLS_WRITE_BUF_SIZE]),
+        split_buffers(tcp_rx),
+        split_buffers(tcp_tx),
+        split_buffers(tls_read),
+        split_buffers(tls_write),
     );
 
     let control_url = option_env!("CONTROL_URL").unwrap_or("https://controlplane.tailscale.com");
@@ -232,17 +326,8 @@ async fn main(spawner: Spawner) -> ! {
 
     let allowed_pool =
         ALLOWED_POOL.init([[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 0); MAX_IPS]; MAX_PEERS]);
-    let (peers, wg_peers) = PeerTable::<MAX_PEERS, MAX_EPS>::init_borrowed::<
-        _,
-        MAX_IPS,
-        REPLAY_WORDS,
-    >(
-        &mut crypto, &node_key, allowed_pool, Some(WgDuration::from_secs(25))
-    )
-    .expect("init peer slots");
-    let wg_peers = WG_PEERS.init(wg_peers);
-    let tunnel =
-        Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Borrowed(&mut wg_peers[..]));
+    let (peers, wg_peers) = init_peers(&mut crypto, &node_key, allowed_pool, &WG_PEERS);
+    let tunnel = Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Borrowed(wg_peers));
 
     let mut cfg = ClientConfig::new(
         control_url,
@@ -276,7 +361,10 @@ async fn main(spawner: Spawner) -> ! {
 
     info!("Connecting to control server {}", control_url);
     log_heap("before connect");
-    let control = match Node::connect_control(&mut connector, &crypto, &mut rng, &cfg)
+    // Box the connect futures: they embed the TLS handshake (~29 KiB) and,
+    // if kept inline, inflate the main task's executor POOL and poll frame
+    // enough to overflow the DRAM-backed stack.
+    let control = match connect_control_boxed(&mut connector, &crypto, &mut rng, &cfg)
         .await
         .expect("connect to control plane")
     {
@@ -297,10 +385,11 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
     };
+    log_heap("control connected");
     // Build the node in a heap allocation: TailboneNode is ~21 KiB, and keeping
     // it inline in the connect future and its return value makes the main
     // task's DRAM-backed stack overflow during the TLS handshake.
-    let mut node = Node::finish_boxed(
+    let mut node = finish_boxed_future(
         control,
         &mut connector,
         &mut udp,
