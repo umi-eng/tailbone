@@ -518,8 +518,10 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
 fn into_borrowed<'a>(slice: ManagedSlice<'a, AllowedIp>) -> Option<&'a mut [AllowedIp]> {
     match slice {
         ManagedSlice::Borrowed(buf) => Some(buf),
-        #[cfg(feature = "alloc")]
-        ManagedSlice::Owned(_) => None,
+        // `Owned` exists whenever `managed`'s alloc/std feature is enabled, which can
+        // happen via feature unification even if this crate's `alloc` feature is off.
+        #[allow(unreachable_patterns)]
+        _ => None,
     }
 }
 
