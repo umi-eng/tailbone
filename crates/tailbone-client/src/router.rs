@@ -32,6 +32,16 @@ pub enum OutboundControl<const MAX_PROBES: usize = 8> {
     },
 }
 
+/// Action to take after handling a DISCO packet received over DERP.
+pub enum DerpDiscoReply<const MAX_EPS: usize = 8> {
+    /// A sealed DISCO `Pong` of `len` bytes in the output buffer, to send back
+    /// to the sender over DERP.
+    Pong(usize),
+    /// A sealed DISCO `Ping` of `len` bytes in the output buffer, to send to
+    /// each of these UDP endpoints.
+    Ping(Vec<Endpoint, MAX_EPS>, usize),
+}
+
 pub struct MagicRouter<const MAX_EPS: usize = 8> {
     pub local_node_pub: NodePublic,
     pub local_disco_pub: DiscoPublic,
@@ -214,25 +224,36 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
     }
 
     /// Handles an incoming DISCO packet arriving via DERP from `src_node`.
-    /// On `CallMeMaybe`, returns candidate UDP endpoints and a sealed `Ping` in `ping_out`.
+    ///
+    /// A `Ping` is answered with a sealed `Pong` to send back over DERP. On
+    /// `CallMeMaybe`, returns candidate UDP endpoints and a sealed `Ping` in
+    /// `out`.
     pub fn handle_derp_disco<'a, const MAX_PEERS: usize>(
         &self,
         peers: &mut PeerTable<'a, MAX_PEERS, MAX_EPS>,
         src_node: &NodePublic,
         pkt: &[u8],
         rng: &mut impl Random,
-        ping_out: &mut [u8],
-    ) -> Option<(Vec<Endpoint, MAX_EPS>, usize)> {
-        if !self.allow_direct {
-            return None;
-        }
+        out: &mut [u8],
+    ) -> Option<DerpDiscoReply<MAX_EPS>> {
         let sender = disco::sender_key(pkt)?;
         let slot = peers.find_by_disco_key(&sender).or_else(|| peers.find_by_node_key(src_node))?;
         let peer = peers.get_mut(slot)?;
         let shared = peer.disco_shared.as_ref()?;
         let (_, msg) = disco::open::<MAX_EPS>(shared, pkt)?;
         match msg {
+            disco::Message::Ping { txid, .. } => {
+                // Answer over DERP; there is no direct UDP source address to report.
+                let pong: disco::Message<MAX_EPS> =
+                    disco::Message::Pong { txid, src: SocketAddr::from(([0, 0, 0, 0], 0)) };
+                let len = disco::seal(shared, &self.local_disco_pub, &pong, rng, out)?;
+                Some(DerpDiscoReply::Pong(len))
+            }
+            disco::Message::Pong { .. } => None,
             disco::Message::CallMeMaybe { endpoints } => {
+                if !self.allow_direct {
+                    return None;
+                }
                 let mut targets = Vec::new();
                 for ep in endpoints {
                     let ep = Endpoint::from(ep);
@@ -251,10 +272,9 @@ impl<const MAX_EPS: usize> MagicRouter<MAX_EPS> {
                 rng.fill_bytes(&mut txid);
                 let ping: disco::Message<MAX_EPS> =
                     disco::Message::Ping { txid, node_key: Some(self.local_node_pub) };
-                let ping_len = disco::seal(shared, &self.local_disco_pub, &ping, rng, ping_out)?;
-                Some((targets, ping_len))
+                let ping_len = disco::seal(shared, &self.local_disco_pub, &ping, rng, out)?;
+                Some(DerpDiscoReply::Ping(targets, ping_len))
             }
-            _ => None,
         }
     }
 }
@@ -294,5 +314,103 @@ pub fn encode_src_addr(addr: SocketAddr, buf: &mut [u8; 18]) -> &[u8] {
             buf[16..18].copy_from_slice(&v6.port().to_be_bytes());
             &buf[..18]
         }
+    }
+}
+
+#[cfg(all(test, feature = "software-crypto"))]
+mod tests {
+    use super::*;
+    use core::net::Ipv4Addr;
+    use managed::ManagedSlice;
+    use tailbone_proto::DiscoPrivate;
+    use tailbone_proto::MapUpdate;
+    use tailbone_proto::NodePrivate;
+    use tailbone_proto::PeerInfo;
+    use tailbone_proto::nacl::SharedKey;
+    use wg_proto::AllowedIp;
+    use wg_proto::SoftwareCrypto;
+    use wg_proto::Tunnel;
+
+    struct DummyRng(u8);
+    impl Random for DummyRng {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), wg_proto::RandomError> {
+            for b in dest {
+                *b = self.0;
+                self.0 = self.0.wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn answers_disco_ping_received_over_derp() {
+        let mut crypto = SoftwareCrypto;
+        let local_node_priv = NodePrivate::from_bytes([0x11; 32]);
+        let local_disco_priv = DiscoPrivate::from_bytes([0x22; 32]);
+        let local_node_pub = local_node_priv.public(&mut crypto);
+        let local_disco_pub = local_disco_priv.public(&mut crypto);
+
+        let peer_node_priv = NodePrivate::from_bytes([0x33; 32]);
+        let peer_disco_priv = DiscoPrivate::from_bytes([0x44; 32]);
+        let peer_node_pub = peer_node_priv.public(&mut crypto);
+        let peer_disco_pub = peer_disco_priv.public(&mut crypto);
+
+        let mut allowed_pool = [[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 32); 4]; 4];
+        let (mut table, mut peers) = PeerTable::<4, 4>::init_borrowed::<_, 4, 4>(
+            &mut crypto,
+            &local_node_priv,
+            &mut allowed_pool,
+            None,
+        )
+        .unwrap();
+        let mut tunnel: Tunnel<'_, SoftwareCrypto, 4> = Tunnel::new(
+            SoftwareCrypto,
+            local_node_priv.0.clone(),
+            ManagedSlice::Borrowed(&mut peers),
+        );
+
+        let mut update: MapUpdate<4, 4, 4, 4> =
+            MapUpdate { has_full_peers: true, ..Default::default() };
+        let info: PeerInfo<4, 4> = PeerInfo {
+            id: 10,
+            key: peer_node_pub,
+            disco_key: Some(peer_disco_pub),
+            home_derp: 999,
+            ..Default::default()
+        };
+        update.peers.push(info).unwrap();
+        table.apply_update(&mut tunnel, &local_node_priv, &local_disco_priv, &update);
+
+        let router = MagicRouter::<4>::new(local_node_pub, local_disco_pub, true, true);
+
+        let peer_shared = SharedKey::precompute(
+            &mut crypto,
+            peer_disco_priv.as_bytes(),
+            local_disco_pub.as_bytes(),
+        )
+        .unwrap();
+        let mut rng = DummyRng(1);
+        let txid = [0xab; 12];
+        let ping: disco::Message<4> = disco::Message::Ping { txid, node_key: Some(peer_node_pub) };
+        let mut ping_buf = [0u8; 160];
+        let ping_len =
+            disco::seal(&peer_shared, &peer_disco_pub, &ping, &mut rng, &mut ping_buf).unwrap();
+
+        let mut out = [0u8; 160];
+        let reply = router
+            .handle_derp_disco(
+                &mut table,
+                &peer_node_pub,
+                &ping_buf[..ping_len],
+                &mut rng,
+                &mut out,
+            )
+            .expect("expected a reply");
+        let DerpDiscoReply::Pong(len) = reply else {
+            panic!("expected a pong");
+        };
+
+        let (_, msg) = disco::open::<4>(&peer_shared, &out[..len]).unwrap();
+        assert_eq!(msg, disco::Message::Pong { txid, src: SocketAddr::from(([0, 0, 0, 0], 0)) });
     }
 }
