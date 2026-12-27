@@ -29,6 +29,7 @@ use tailbone_smoltcp::StdTcpConnector;
 use tailbone_smoltcp::StdTcpStream;
 use tailbone_smoltcp::StdUdpTransport;
 use tailbone_smoltcp::TailboneNode;
+use wg_proto::AllowedIp;
 use wg_proto::Duration as WgDuration;
 use wg_proto::ManagedSlice;
 use wg_proto::Random;
@@ -270,13 +271,17 @@ async fn spawn_node(
     let node_key = NodePrivate::generate(&mut rng);
     let disco_key = DiscoPrivate::generate(&mut rng);
 
-    let (peers, wg_peers) = PeerTable::<8, 8>::init_owned::<_, 32>(
+    let allowed_pool: &'static mut [AllowedIp] =
+        Box::leak(vec![AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 0); 8 * 4].into_boxed_slice());
+    let (peers, wg_peers) = PeerTable::<8, 8>::init::<_, 4, 32>(
         &mut crypto,
         &node_key,
+        allowed_pool,
         Some(WgDuration::from_secs(25)),
     )
     .unwrap();
-    let tunnel = Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Owned(wg_peers));
+    let wg_peers = Box::leak(Box::new(wg_peers));
+    let tunnel = Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Borrowed(wg_peers));
 
     let mut udp = StdUdpTransport::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
     if !advertise_local_udp {

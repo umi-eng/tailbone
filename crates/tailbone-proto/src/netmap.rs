@@ -189,7 +189,7 @@ impl<const MAX_EPS: usize> PeerEntry<MAX_EPS> {
 /// without tearing down active WireGuard sessions for unchanged peers.
 pub struct PeerTable<'a, const MAX_PEERS: usize = 16, const MAX_EPS: usize = 8> {
     entries: [Option<PeerEntry<MAX_EPS>>; MAX_PEERS],
-    parked_allowed: [Option<ManagedSlice<'a, AllowedIp>>; MAX_PEERS],
+    parked_allowed: [Option<&'a mut [AllowedIp]>; MAX_PEERS],
     slot_generation: [u32; MAX_PEERS],
     generation: u32,
     full_peers_pending: bool,
@@ -198,10 +198,10 @@ pub struct PeerTable<'a, const MAX_PEERS: usize = 16, const MAX_EPS: usize = 8> 
 
 impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, MAX_EPS> {
     /// Initializes inactive `wg_proto::Peer` slots for a `no_std` fixed-capacity `Tunnel`.
-    pub fn init_borrowed<C: Crypto, const MAX_IPS: usize, const REPLAY_WORDS: usize>(
+    pub fn init<C: Crypto, const MAX_IPS: usize, const REPLAY_WORDS: usize>(
         crypto: &mut C,
         node_priv: &NodePrivate,
-        allowed_pool: &'a mut [[AllowedIp; MAX_IPS]; MAX_PEERS],
+        allowed_pool: &'a mut [AllowedIp],
         persistent_keepalive: Option<Duration>,
     ) -> Result<(Self, [Peer<'a, REPLAY_WORDS>; MAX_PEERS]), CryptoError> {
         let local_pub = node_priv.public(crypto).0;
@@ -209,36 +209,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
         let peers = core::array::from_fn(|_| {
             make_inactive_peer(crypto, node_priv, local_pub).expect("validated local key")
         });
-        let mut parked: [Option<ManagedSlice<'a, AllowedIp>>; MAX_PEERS] =
-            core::array::from_fn(|_| None);
-        for (slot, buf) in parked.iter_mut().zip(allowed_pool.iter_mut()) {
-            *slot = Some(ManagedSlice::Borrowed(buf.as_mut_slice()));
-        }
-        Ok((
-            Self {
-                entries: core::array::from_fn(|_| None),
-                parked_allowed: parked,
-                slot_generation: [0; MAX_PEERS],
-                generation: 1,
-                full_peers_pending: false,
-                persistent_keepalive,
-            },
-            peers,
-        ))
-    }
-
-    #[cfg(feature = "alloc")]
-    pub fn init_owned<C: Crypto, const REPLAY_WORDS: usize>(
-        crypto: &mut C,
-        node_priv: &NodePrivate,
-        persistent_keepalive: Option<Duration>,
-    ) -> Result<(Self, alloc::vec::Vec<Peer<'a, REPLAY_WORDS>>), CryptoError> {
-        let local_pub = node_priv.public(crypto).0;
-        let mut peers = alloc::vec::Vec::with_capacity(MAX_PEERS);
-        for _ in 0..MAX_PEERS {
-            peers.push(make_inactive_peer(crypto, node_priv, local_pub)?);
-        }
-        let parked = core::array::from_fn(|_| Some(ManagedSlice::Owned(alloc::vec::Vec::new())));
+        let mut chunks = allowed_pool.chunks_mut(MAX_IPS);
+        let parked: [Option<&'a mut [AllowedIp]>; MAX_PEERS] =
+            core::array::from_fn(|_| chunks.next());
         Ok((
             Self {
                 entries: core::array::from_fn(|_| None),
@@ -398,14 +371,18 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
             if slice.is_empty()
                 && let Some(parked) = self.parked_allowed[slot].take()
             {
-                slice = parked;
+                slice = ManagedSlice::Borrowed(parked);
             }
             if info.allowed_ips.is_empty() {
-                if !slice.is_empty() {
-                    self.parked_allowed[slot] = Some(slice);
+                if !slice.is_empty()
+                    && let ManagedSlice::Borrowed(buf) = slice
+                {
+                    self.parked_allowed[slot] = Some(buf);
                 }
             } else {
-                fill_allowed_slice(&mut slice, &info.allowed_ips);
+                if let ManagedSlice::Borrowed(buf) = &mut slice {
+                    fill_allowed_slice(buf, &info.allowed_ips);
+                }
                 tunnel.peers_mut()[slot].allowed_ips = slice;
             }
 
@@ -433,13 +410,13 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
             self.remove_slot(tunnel, node_priv, slot);
         }
 
-        let mut slice = self.parked_allowed[slot].take().unwrap_or(ManagedSlice::Borrowed(&mut []));
+        let slice = self.parked_allowed[slot].take().unwrap_or(&mut []);
         let peer_allowed = if info.allowed_ips.is_empty() {
             self.parked_allowed[slot] = Some(slice);
             ManagedSlice::Borrowed(&mut [])
         } else {
-            fill_allowed_slice(&mut slice, &info.allowed_ips);
-            slice
+            fill_allowed_slice(slice, &info.allowed_ips);
+            ManagedSlice::Borrowed(slice)
         };
 
         let Ok(new_peer) = Peer::new(
@@ -526,8 +503,11 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
             &mut tunnel.peers_mut()[slot].allowed_ips,
             ManagedSlice::Borrowed(&mut []),
         );
-        if self.parked_allowed[slot].is_none() && !old_slice.is_empty() {
-            self.parked_allowed[slot] = Some(old_slice);
+        if self.parked_allowed[slot].is_none()
+            && !old_slice.is_empty()
+            && let ManagedSlice::Borrowed(buf) = old_slice
+        {
+            self.parked_allowed[slot] = Some(buf);
         }
         if let Ok(inactive) = make_inactive_peer(tunnel.crypto_mut(), node_priv, local_pub) {
             tunnel.peers_mut()[slot] = inactive;
@@ -537,24 +517,15 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
     }
 }
 
-fn fill_allowed_slice(target: &mut ManagedSlice<'_, AllowedIp>, src: &[AllowedIp]) {
-    match target {
-        ManagedSlice::Borrowed(buf) => {
-            if buf.is_empty() || src.is_empty() {
-                return;
-            }
-            let n = src.len().min(buf.len());
-            buf[..n].copy_from_slice(&src[..n]);
-            let pad = src[n - 1];
-            for slot in &mut buf[n..] {
-                *slot = pad;
-            }
-        }
-        #[cfg(feature = "alloc")]
-        ManagedSlice::Owned(vec) => {
-            vec.clear();
-            vec.extend_from_slice(src);
-        }
+fn fill_allowed_slice(target: &mut [AllowedIp], src: &[AllowedIp]) {
+    if target.is_empty() || src.is_empty() {
+        return;
+    }
+    let n = src.len().min(target.len());
+    target[..n].copy_from_slice(&src[..n]);
+    let pad = src[n - 1];
+    for slot in &mut target[n..] {
+        *slot = pad;
     }
 }
 
@@ -588,14 +559,10 @@ mod tests {
         let peer_a_priv = NodePrivate::from_bytes([0x33; 32]);
         let peer_a_pub = peer_a_priv.public(&mut crypto);
 
-        let mut allowed_pool = [[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 32); 4]; 4];
-        let (mut table, mut peers) = PeerTable::<4, 4>::init_borrowed::<_, 4, 4>(
-            &mut crypto,
-            &local_priv,
-            &mut allowed_pool,
-            None,
-        )
-        .unwrap();
+        let mut allowed_pool = [AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 32); 16];
+        let (mut table, mut peers) =
+            PeerTable::<4, 4>::init::<_, 4, 4>(&mut crypto, &local_priv, &mut allowed_pool, None)
+                .unwrap();
         let mut tunnel: Tunnel<'_, SoftwareCrypto, 4> =
             Tunnel::new(SoftwareCrypto, local_priv.0.clone(), ManagedSlice::Borrowed(&mut peers));
 
@@ -625,14 +592,10 @@ mod tests {
         let key_a = NodePrivate::from_bytes([0x33; 32]).public(&mut crypto);
         let key_b = NodePrivate::from_bytes([0x44; 32]).public(&mut crypto);
 
-        let mut allowed_pool = [[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 32); 4]; 4];
-        let (mut table, mut peers) = PeerTable::<4, 4>::init_borrowed::<_, 4, 4>(
-            &mut crypto,
-            &local_priv,
-            &mut allowed_pool,
-            None,
-        )
-        .unwrap();
+        let mut allowed_pool = [AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 32); 16];
+        let (mut table, mut peers) =
+            PeerTable::<4, 4>::init::<_, 4, 4>(&mut crypto, &local_priv, &mut allowed_pool, None)
+                .unwrap();
         let mut tunnel: Tunnel<'_, SoftwareCrypto, 4> =
             Tunnel::new(SoftwareCrypto, local_priv.0.clone(), ManagedSlice::Borrowed(&mut peers));
 
