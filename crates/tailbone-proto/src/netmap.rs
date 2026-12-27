@@ -375,14 +375,12 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
             }
             if info.allowed_ips.is_empty() {
                 if !slice.is_empty()
-                    && let ManagedSlice::Borrowed(buf) = slice
+                    && let Some(buf) = into_borrowed(slice)
                 {
                     self.parked_allowed[slot] = Some(buf);
                 }
             } else {
-                if let ManagedSlice::Borrowed(buf) = &mut slice {
-                    fill_allowed_slice(buf, &info.allowed_ips);
-                }
+                fill_allowed_slice(&mut slice, &info.allowed_ips);
                 tunnel.peers_mut()[slot].allowed_ips = slice;
             }
 
@@ -505,7 +503,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
         );
         if self.parked_allowed[slot].is_none()
             && !old_slice.is_empty()
-            && let ManagedSlice::Borrowed(buf) = old_slice
+            && let Some(buf) = into_borrowed(old_slice)
         {
             self.parked_allowed[slot] = Some(buf);
         }
@@ -514,6 +512,14 @@ impl<'a, const MAX_PEERS: usize, const MAX_EPS: usize> PeerTable<'a, MAX_PEERS, 
         }
         self.entries[slot] = None;
         self.slot_generation[slot] = 0;
+    }
+}
+
+fn into_borrowed<'a>(slice: ManagedSlice<'a, AllowedIp>) -> Option<&'a mut [AllowedIp]> {
+    match slice {
+        ManagedSlice::Borrowed(buf) => Some(buf),
+        #[cfg(feature = "alloc")]
+        ManagedSlice::Owned(_) => None,
     }
 }
 
