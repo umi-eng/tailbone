@@ -2,7 +2,6 @@ use crate::net::EmbassyTcpStream;
 use crate::net::NetError;
 use crate::platform::EspRng;
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use core::cell::Cell;
 use embedded_tls::Aes128GcmSha256;
 use embedded_tls::Certificate;
@@ -43,17 +42,17 @@ const CA_CERT: &[u8] = include_bytes!("isrg-root-x1.der");
 /// control server has no extra cert); if that fails, it retries without the
 /// trailing entry and records the extracted key so the DERP client can bind
 /// `FrameServerKey` to the TLS connection.
-struct DerpAwareVerifier<CipherSuite, Clock, const CERT_SIZE: usize>
+struct DerpAwareVerifier<'a, CipherSuite, Clock, const CERT_SIZE: usize>
 where
     CipherSuite: TlsCipherSuite,
     Clock: TlsClock,
 {
     inner: CertVerifier<'static, CipherSuite, Clock, CERT_SIZE>,
-    server_key: Rc<Cell<Option<[u8; 32]>>>,
+    server_key: &'a Cell<Option<[u8; 32]>>,
 }
 
 impl<CipherSuite, Clock, const CERT_SIZE: usize> TlsVerifier<CipherSuite>
-    for DerpAwareVerifier<CipherSuite, Clock, CERT_SIZE>
+    for DerpAwareVerifier<'_, CipherSuite, Clock, CERT_SIZE>
 where
     CipherSuite: TlsCipherSuite,
     Clock: TlsClock,
@@ -92,7 +91,7 @@ where
     }
 }
 
-impl<CipherSuite, Clock, const CERT_SIZE: usize> DerpAwareVerifier<CipherSuite, Clock, CERT_SIZE>
+impl<CipherSuite, Clock, const CERT_SIZE: usize> DerpAwareVerifier<'_, CipherSuite, Clock, CERT_SIZE>
 where
     CipherSuite: TlsCipherSuite,
     Clock: TlsClock,
@@ -262,13 +261,13 @@ fn extract_ed25519_spki(cert_der: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// TLS provider that verifies the server chain against ISRG Root X1.
-struct TlsProvider {
+struct TlsProvider<'a> {
     rng: EspRng,
-    verifier: DerpAwareVerifier<Aes128GcmSha256, NoClock, TLS_CERT_SIZE>,
+    verifier: DerpAwareVerifier<'a, Aes128GcmSha256, NoClock, TLS_CERT_SIZE>,
 }
 
-impl TlsProvider {
-    fn new(server_key: Rc<Cell<Option<[u8; 32]>>>) -> Self {
+impl<'a> TlsProvider<'a> {
+    fn new(server_key: &'a Cell<Option<[u8; 32]>>) -> Self {
         Self {
             rng: EspRng::new(),
             verifier: DerpAwareVerifier {
@@ -279,7 +278,7 @@ impl TlsProvider {
     }
 }
 
-impl CryptoProvider for TlsProvider {
+impl CryptoProvider for TlsProvider<'_> {
     type CipherSuite = Aes128GcmSha256;
     type Signature = [u8; 0];
 
@@ -429,7 +428,7 @@ impl embedded_io_async::Write for PrefetchTcpStream {
 /// Cancel-safe TLS stream.
 pub(crate) struct TlsStream {
     tls: TlsConnection<'static, PrefetchTcpStream, Aes128GcmSha256>,
-    server_key: Rc<Cell<Option<[u8; 32]>>>,
+    server_key: Option<[u8; 32]>,
 }
 
 impl TlsStream {
@@ -441,7 +440,7 @@ impl TlsStream {
         let transport = PrefetchTcpStream::new(tcp);
         Self {
             tls: TlsConnection::new(transport, read_buf, write_buf),
-            server_key: Rc::new(Cell::new(None)),
+            server_key: None,
         }
     }
 
@@ -455,10 +454,13 @@ impl TlsStream {
         let config = TlsConfig::new()
             .with_server_name(host)
             .with_max_fragment_length(MaxFragmentLength::Bits12);
-        let provider = TlsProvider::new(self.server_key.clone());
+        let server_key = Cell::new(None);
+        let provider = TlsProvider::new(&server_key);
         // Box the handshake future so it does not inflate the enclosing
         // `connect_control` future (and thus the main task's poll frame).
-        Box::pin(self.tls.open(TlsContext::new(&config, provider))).await
+        Box::pin(self.tls.open(TlsContext::new(&config, provider))).await?;
+        self.server_key = server_key.get();
+        Ok(())
     }
 
     /// DERP server key extracted from the TLS chain's trailing self-signed
@@ -466,7 +468,7 @@ impl TlsStream {
     /// connection.
     #[allow(dead_code)]
     pub(crate) fn server_key(&self) -> Option<[u8; 32]> {
-        self.server_key.get()
+        self.server_key
     }
 }
 
