@@ -256,9 +256,16 @@ async fn main(spawner: Spawner) -> ! {
     // fetch and saves a TLS connection.
     cfg.server_key =
         Some(MachinePublic::parse_str(TAILSCALE_CONTROL_KEY).expect("valid Tailscale control key"));
-    // DERP servers append a self-signed key certificate to their TLS chain,
-    // which the embedded verifier does not handle. Use direct UDP instead.
-    cfg.allow_derp = false;
+    // DERP is off by default so the node uses direct UDP. Set `FORCE_DERP=1`
+    // at build time to disable direct paths and relay all peer traffic through
+    // the home DERP region, which exercises the DERP client and TLS verifier.
+    let force_derp = matches!(option_env!("FORCE_DERP"), Some("1") | Some("true"));
+    if force_derp {
+        cfg.allow_direct = false;
+        cfg.allow_derp = true;
+    } else {
+        cfg.allow_derp = false;
+    }
     // Report tailbone and the hardware platform to the Tailscale admin UI.
     cfg.os = "tailbone";
     cfg.os_version = "ESP32-C3";
