@@ -18,4 +18,3 @@ wg-proto.workspace = true
 managed.workspace = true
 heapless.workspace = true
 embedded-io-async.workspace = true
-embassy-futures.workspace = true
