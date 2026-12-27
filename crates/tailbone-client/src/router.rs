@@ -355,8 +355,8 @@ mod tests {
         let peer_node_pub = peer_node_priv.public(&mut crypto);
         let peer_disco_pub = peer_disco_priv.public(&mut crypto);
 
-        let mut allowed_pool = [[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 32); 4]; 4];
-        let (mut table, mut peers) = PeerTable::<4, 4>::init_borrowed::<_, 4, 4>(
+        let mut allowed_pool = [AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 32); 16];
+        let (mut table, mut peers) = PeerTable::<4, 4>::init::<_, 4, 4>(
             &mut crypto,
             &local_node_priv,
             &mut allowed_pool,

@@ -29,6 +29,7 @@ use tailbone_smoltcp::StdTcpConnector;
 use tailbone_smoltcp::StdTcpStream;
 use tailbone_smoltcp::StdUdpTransport;
 use tailbone_smoltcp::TailboneNode;
+use wg_proto::AllowedIp;
 use wg_proto::Duration as WgDuration;
 use wg_proto::ManagedSlice;
 use wg_proto::Random;
@@ -255,6 +256,7 @@ impl Random for TestRng {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_node(
     control_url: &str,
     preauth_key: &str,
@@ -263,6 +265,7 @@ async fn spawn_node(
     allow_direct: bool,
     allow_derp: bool,
     advertise_local_udp: bool,
+    persistent_keepalive: Option<WgDuration>,
 ) -> (Box<TestNode>, StdUdpTransport, StdClock, TestRng) {
     let mut rng = TestRng::from_seed(seed);
     let mut crypto = SoftwareCrypto;
@@ -270,13 +273,17 @@ async fn spawn_node(
     let node_key = NodePrivate::generate(&mut rng);
     let disco_key = DiscoPrivate::generate(&mut rng);
 
-    let (peers, wg_peers) = PeerTable::<8, 8>::init_owned::<_, 32>(
+    let allowed_pool: &'static mut [AllowedIp] =
+        Box::leak(vec![AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 0); 8 * 4].into_boxed_slice());
+    let (peers, wg_peers) = PeerTable::<8, 8>::init::<_, 4, 32>(
         &mut crypto,
         &node_key,
-        Some(WgDuration::from_secs(25)),
+        allowed_pool,
+        persistent_keepalive,
     )
     .unwrap();
-    let tunnel = Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Owned(wg_peers));
+    let wg_peers = Box::leak(Box::new(wg_peers));
+    let tunnel = Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Borrowed(wg_peers));
 
     let mut udp = StdUdpTransport::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
     if !advertise_local_udp {
@@ -336,10 +343,29 @@ fn headscale_direct_udp_tcp_and_ping() {
     let hs = HeadscaleFixture::start("direct");
 
     block_on(async {
-        let (mut node_a, mut udp_a, clock_a, mut rng_a) =
-            spawn_node(&hs.control_url, &hs.preauth_key, "node-a", 0x1001, true, true, true).await;
-        let (mut node_b, mut udp_b, clock_b, mut rng_b) =
-            spawn_node(&hs.control_url, &hs.preauth_key, "node-b", 0x2002, true, true, true).await;
+        let keepalive = Some(WgDuration::from_secs(25));
+        let (mut node_a, mut udp_a, clock_a, mut rng_a) = spawn_node(
+            &hs.control_url,
+            &hs.preauth_key,
+            "node-a",
+            0x1001,
+            true,
+            true,
+            true,
+            keepalive,
+        )
+        .await;
+        let (mut node_b, mut udp_b, clock_b, mut rng_b) = spawn_node(
+            &hs.control_url,
+            &hs.preauth_key,
+            "node-b",
+            0x2002,
+            true,
+            true,
+            true,
+            keepalive,
+        )
+        .await;
 
         let ip_a = node_a.self_node.ipv4().expect("node A should have Tailscale IPv4");
         let ip_b = node_b.self_node.ipv4().expect("node B should have Tailscale IPv4");
@@ -522,12 +548,29 @@ fn headscale_derp_relay_only() {
     let hs = HeadscaleFixture::start("derp");
 
     block_on(async {
-        let (mut node_a, mut udp_a, clock_a, mut rng_a) =
-            spawn_node(&hs.control_url, &hs.preauth_key, "derp-a", 0x3003, false, true, false)
-                .await;
-        let (mut node_b, mut udp_b, clock_b, mut rng_b) =
-            spawn_node(&hs.control_url, &hs.preauth_key, "derp-b", 0x4004, false, true, false)
-                .await;
+        let keepalive = Some(WgDuration::from_secs(25));
+        let (mut node_a, mut udp_a, clock_a, mut rng_a) = spawn_node(
+            &hs.control_url,
+            &hs.preauth_key,
+            "derp-a",
+            0x3003,
+            false,
+            true,
+            false,
+            keepalive,
+        )
+        .await;
+        let (mut node_b, mut udp_b, clock_b, mut rng_b) = spawn_node(
+            &hs.control_url,
+            &hs.preauth_key,
+            "derp-b",
+            0x4004,
+            false,
+            true,
+            false,
+            keepalive,
+        )
+        .await;
 
         assert!(node_a.derp.is_some(), "node A must connect to Headscale embedded DERP");
         assert!(node_b.derp.is_some(), "node B must connect to Headscale embedded DERP");
@@ -594,10 +637,14 @@ fn headscale_disco_upgrades_derp_to_direct() {
         // Both nodes start with allow_direct=true + allow_derp=true.
         // Because neither initially has a verified direct path, initial traffic uses DERP
         // and triggers DISCO CallMeMaybe + Ping/Pong, upgrading both to direct UDP.
+        // Disable persistent keepalive so the setup loop does not initiate a handshake
+        // (and therefore DISCO probes) before the test sends traffic.
         let (mut node_a, mut udp_a, clock_a, mut rng_a) =
-            spawn_node(&hs.control_url, &hs.preauth_key, "disco-a", 0x5005, true, true, true).await;
+            spawn_node(&hs.control_url, &hs.preauth_key, "disco-a", 0x5005, true, true, true, None)
+                .await;
         let (mut node_b, mut udp_b, clock_b, mut rng_b) =
-            spawn_node(&hs.control_url, &hs.preauth_key, "disco-b", 0x6006, true, true, true).await;
+            spawn_node(&hs.control_url, &hs.preauth_key, "disco-b", 0x6006, true, true, true, None)
+                .await;
 
         assert!(node_a.derp.is_some());
         assert!(node_b.derp.is_some());

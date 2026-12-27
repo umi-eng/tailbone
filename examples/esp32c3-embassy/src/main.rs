@@ -165,10 +165,10 @@ fn connect_control_boxed<'a, 'b>(
 fn init_peers(
     crypto: &mut SoftwareCrypto,
     node_key: &NodePrivate,
-    allowed_pool: &'static mut [[AllowedIp; MAX_IPS]; MAX_PEERS],
+    allowed_pool: &'static mut [AllowedIp],
     wg_peers: &'static StaticCell<[Peer<'static, REPLAY_WORDS>; MAX_PEERS]>,
 ) -> (PeerTable<'static, MAX_PEERS, MAX_EPS>, &'static mut [Peer<'static, REPLAY_WORDS>]) {
-    let (peers, peers_arr) = PeerTable::<MAX_PEERS, MAX_EPS>::init_borrowed::<
+    let (peers, peers_arr) = PeerTable::<MAX_PEERS, MAX_EPS>::init::<
         _,
         MAX_IPS,
         REPLAY_WORDS,
@@ -321,11 +321,11 @@ async fn main(spawner: Spawner) -> ! {
     let node_key = NodePrivate::generate(&mut rng);
     let disco_key = DiscoPrivate::generate(&mut rng);
 
-    static ALLOWED_POOL: StaticCell<[[AllowedIp; MAX_IPS]; MAX_PEERS]> = StaticCell::new();
+    static ALLOWED_POOL: StaticCell<[AllowedIp; MAX_IPS * MAX_PEERS]> = StaticCell::new();
     static WG_PEERS: StaticCell<[Peer<'static, REPLAY_WORDS>; MAX_PEERS]> = StaticCell::new();
 
     let allowed_pool =
-        ALLOWED_POOL.init([[AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 0); MAX_IPS]; MAX_PEERS]);
+        ALLOWED_POOL.init([AllowedIp::v4(Ipv4Addr::UNSPECIFIED, 0); MAX_IPS * MAX_PEERS]);
     let (peers, wg_peers) = init_peers(&mut crypto, &node_key, allowed_pool, &WG_PEERS);
     let tunnel = Tunnel::new(SoftwareCrypto, node_key.0.clone(), ManagedSlice::Borrowed(wg_peers));
 
