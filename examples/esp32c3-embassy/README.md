@@ -96,8 +96,9 @@ RX from <esp_tailscale_ip>:7777: "ping from tailbone"
   example enables the SAR ADC entropy source (`TrngSource`) and wraps the
   resulting `Trng`, so output is true random independent of radio state.
 - The outer UDP socket is bound to `:41641` and the ESP32-C3 advertises its
-  Wi-Fi IP as a direct endpoint. DERP is disabled because the embedded TLS
-  verifier does not handle the DERP server's extra self-signed certificate.
+  Wi-Fi IP as a direct endpoint. DERP is disabled by default; set `FORCE_DERP=1`
+  to relay all peer traffic through DERP instead. The embedded TLS verifier
+  tolerates the DERP server's trailing self-signed key certificate.
 - The example embeds ISRG Root X1 (`src/isrg-root-x1.der`) and the Tailscale
   control plane public key (`TAILSCALE_CONTROL_KEY`). Update them if Tailscale
   or Let's Encrypt rotates them.
