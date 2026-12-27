@@ -34,6 +34,18 @@ cargo run --release
 
 `CONTROL_URL` defaults to `https://controlplane.tailscale.com`.
 
+To test the DERP relay path, build with `FORCE_DERP=1`. This disables direct
+UDP paths so all peer traffic is relayed through the node's home DERP region:
+
+```sh
+cd examples/esp32c3-embassy
+WIFI_SSID="your-ssid" \
+WIFI_PASSWORD="your-password" \
+HOSTNAME="esp32c3" \
+FORCE_DERP=1 \
+cargo run --release
+```
+
 On boot the firmware prints a login URL to the serial console:
 
 ```text
