@@ -1,8 +1,9 @@
-use alloc::rc::Rc;
-use core::cell::Cell;
 use crate::net::EmbassyTcpStream;
 use crate::net::NetError;
 use crate::platform::EspRng;
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use core::cell::Cell;
 use embedded_tls::Aes128GcmSha256;
 use embedded_tls::Certificate;
 use embedded_tls::CertificateEntryRef;
@@ -28,7 +29,10 @@ pub(crate) const TLS_READ_BUF_SIZE: usize = 5 * 1024;
 /// Fits the ~207 B ClientHello and a full 1043 B Noise frame (1024 B payload +
 /// 3 B header + 16 B tag) plus `TLS_RECORD_OVERHEAD` (128 B) in one record.
 pub(crate) const TLS_WRITE_BUF_SIZE: usize = 1280;
-const TLS_CERT_SIZE: usize = 6144;
+const TLS_CERT_SIZE: usize = 4608;
+/// Buffer for re-encoding a certificate chain's raw entries. The largest chain
+/// we handle is the Let's Encrypt chain (~3.6 KiB) plus DERP's self-signed cert.
+const RAW_CERT_BUF_SIZE: usize = 4096;
 const CA_CERT: &[u8] = include_bytes!("isrg-root-x1.der");
 
 /// Wraps `CertVerifier` to tolerate DERP's trailing self-signed key certificate.
@@ -64,19 +68,21 @@ where
         cert: CertificateRef,
     ) -> Result<(), TlsError> {
         let n = cert.entries.len();
-        let full = rebuild_cert(&cert.entries[..])?;
-        match self.inner.verify_certificate(transcript, full) {
-            Ok(()) => Ok(()),
-            Err(_) if n > 1 => {
-                let trimmed = rebuild_cert(&cert.entries[..n - 1])?;
-                self.inner.verify_certificate(transcript, trimmed)?;
-                if let CertificateEntryRef::X509(der) = &cert.entries[n - 1] {
-                    if let Some(key) = extract_ed25519_spki(der) {
-                        self.server_key.set(Some(key));
-                    }
+        // Copy the entries so we can retry if the chain as sent fails.
+        let mut entries = alloc::vec::Vec::with_capacity(n);
+        for e in &cert.entries {
+            entries.push(match e {
+                CertificateEntryRef::X509(bytes) => CertificateEntryRef::X509(bytes),
+                CertificateEntryRef::RawPublicKey(bytes) => {
+                    CertificateEntryRef::RawPublicKey(bytes)
                 }
-                Ok(())
-            }
+            });
+        }
+        // Try the chain as sent first. This is the normal control-server path
+        // and preserves the original raw entries that `verify_signature` needs.
+        match self.inner.verify_certificate(transcript, cert) {
+            Ok(()) => Ok(()),
+            Err(_) if n > 1 => self.verify_trimmed(transcript, &entries),
             Err(err) => Err(err),
         }
     }
@@ -86,21 +92,74 @@ where
     }
 }
 
-fn rebuild_cert<'a>(
-    entries: &[CertificateEntryRef<'a>],
-) -> Result<CertificateRef<'a>, TlsError> {
-    let mut out = CertificateRef::with_context(&[]);
-    for entry in entries {
-        match entry {
-            CertificateEntryRef::X509(bytes) => {
-                out.add(CertificateEntryRef::X509(*bytes))?;
-            }
-            CertificateEntryRef::RawPublicKey(bytes) => {
-                out.add(CertificateEntryRef::RawPublicKey(*bytes))?;
+impl<CipherSuite, Clock, const CERT_SIZE: usize> DerpAwareVerifier<CipherSuite, Clock, CERT_SIZE>
+where
+    CipherSuite: TlsCipherSuite,
+    Clock: TlsClock,
+{
+    /// Retries verification without the trailing entry (DERP's self-signed key
+    /// certificate) and records its key for `FrameServerKey` binding.
+    ///
+    /// Kept out of line so its raw-entry buffer does not inflate the common
+    /// control-server path's stack frame.
+    #[inline(never)]
+    fn verify_trimmed<'a>(
+        &mut self,
+        transcript: &CipherSuite::Hash,
+        entries: &[CertificateEntryRef<'a>],
+    ) -> Result<(), TlsError> {
+        let n = entries.len();
+        let mut raw = [0u8; RAW_CERT_BUF_SIZE];
+        let trimmed = rebuild_cert(&entries[..n - 1], &mut raw)?;
+        self.inner.verify_certificate(transcript, trimmed)?;
+        if let CertificateEntryRef::X509(der) = &entries[n - 1] {
+            if let Some(key) = extract_ed25519_spki(der) {
+                self.server_key.set(Some(key));
             }
         }
+        Ok(())
     }
-    Ok(out)
+}
+
+/// Re-encodes `entries` as a TLS `Certificate` message body and parses it back
+/// into a `CertificateRef` whose `raw_entries` are populated.
+fn rebuild_cert<'a>(
+    entries: &[CertificateEntryRef<'a>],
+    raw: &'a mut [u8],
+) -> Result<CertificateRef<'a>, TlsError> {
+    let mut pos = 0usize;
+    // request_context_len = 0
+    raw[pos] = 0;
+    pos += 1;
+    let entries_len_pos = pos;
+    pos += 3;
+    let entries_start = pos;
+    for entry in entries {
+        let der = match entry {
+            CertificateEntryRef::X509(bytes) => *bytes,
+            CertificateEntryRef::RawPublicKey(_) => return Err(TlsError::InvalidCertificate),
+        };
+        let len = der.len();
+        if pos + 3 + len + 2 > raw.len() {
+            return Err(TlsError::InsufficientSpace);
+        }
+        raw[pos] = (len >> 16) as u8;
+        raw[pos + 1] = (len >> 8) as u8;
+        raw[pos + 2] = len as u8;
+        pos += 3;
+        raw[pos..pos + len].copy_from_slice(der);
+        pos += len;
+        // extensions_len = 0
+        raw[pos] = 0;
+        raw[pos + 1] = 0;
+        pos += 2;
+    }
+    let entries_len = pos - entries_start;
+    raw[entries_len_pos] = (entries_len >> 16) as u8;
+    raw[entries_len_pos + 1] = (entries_len >> 8) as u8;
+    raw[entries_len_pos + 2] = entries_len as u8;
+    let mut pb = (&raw[..pos]).into();
+    CertificateRef::parse(&mut pb)
 }
 
 /// Minimal DER TLV reader for extracting the SPKI from an X.509 certificate.
@@ -397,7 +456,9 @@ impl TlsStream {
             .with_server_name(host)
             .with_max_fragment_length(MaxFragmentLength::Bits12);
         let provider = TlsProvider::new(self.server_key.clone());
-        self.tls.open(TlsContext::new(&config, provider)).await
+        // Box the handshake future so it does not inflate the enclosing
+        // `connect_control` future (and thus the main task's poll frame).
+        Box::pin(self.tls.open(TlsContext::new(&config, provider))).await
     }
 
     /// DERP server key extracted from the TLS chain's trailing self-signed

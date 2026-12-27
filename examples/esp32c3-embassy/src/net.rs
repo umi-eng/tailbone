@@ -91,6 +91,9 @@ impl UdpTransport for EmbassyUdp {
     }
 }
 
+/// Maximum simultaneous outer TCP connections: control + DERP.
+pub(crate) const MAX_CONNECTIONS: usize = 2;
+
 /// Static buffers for one TLS connection.
 struct TlsBuffers {
     read: &'static mut [u8],
@@ -99,28 +102,34 @@ struct TlsBuffers {
 
 /// Outer TCP connector backed by `embassy-net`.
 ///
-/// One socket and one TLS buffer pair cover the control connection. DERP is
-/// disabled in this example, and the control plane key is provided directly so
-/// the `/key` fetch is skipped.
+/// Holds a small pool of sockets and TLS buffer pairs so the control connection
+/// and a DERP connection can be open at the same time. The control plane key is
+/// provided directly so the `/key` fetch is skipped.
 pub(crate) struct EmbassyTcpConnector {
     stack: Stack<'static>,
-    socket: Option<TcpSocket<'static>>,
-    tls_buffers: Option<TlsBuffers>,
+    sockets: [Option<TcpSocket<'static>>; MAX_CONNECTIONS],
+    tls_buffers: [Option<TlsBuffers>; MAX_CONNECTIONS],
 }
 
 impl EmbassyTcpConnector {
     pub(crate) fn new(
         stack: Stack<'static>,
-        tcp_rx: &'static mut [u8],
-        tcp_tx: &'static mut [u8],
-        tls_read: &'static mut [u8],
-        tls_write: &'static mut [u8],
+        tcp_rx: [&'static mut [u8]; MAX_CONNECTIONS],
+        tcp_tx: [&'static mut [u8]; MAX_CONNECTIONS],
+        tls_read: [&'static mut [u8]; MAX_CONNECTIONS],
+        tls_write: [&'static mut [u8]; MAX_CONNECTIONS],
     ) -> Self {
-        Self {
-            stack,
-            socket: Some(TcpSocket::new(stack, tcp_rx, tcp_tx)),
-            tls_buffers: Some(TlsBuffers { read: tls_read, write: tls_write }),
-        }
+        let mut rx = tcp_rx.into_iter();
+        let mut tx = tcp_tx.into_iter();
+        let sockets = core::array::from_fn(|_| {
+            Some(TcpSocket::new(stack, rx.next().unwrap(), tx.next().unwrap()))
+        });
+        let mut read = tls_read.into_iter();
+        let mut write = tls_write.into_iter();
+        let tls_buffers = core::array::from_fn(|_| {
+            Some(TlsBuffers { read: read.next().unwrap(), write: write.next().unwrap() })
+        });
+        Self { stack, sockets, tls_buffers }
     }
 }
 
@@ -140,7 +149,11 @@ impl TcpConnector for EmbassyTcpConnector {
             .await
             .map_err(|_| NetError::Io(ErrorKind::AddrNotAvailable))?;
         let ip = *addrs.first().ok_or(NetError::Io(ErrorKind::AddrNotAvailable))?;
-        let mut socket = self.socket.take().ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
+        let mut socket = self
+            .sockets
+            .iter_mut()
+            .find_map(Option::take)
+            .ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
         socket.set_timeout(Some(EmbassyDuration::from_secs(10)));
         socket
             .connect(IpEndpoint::new(ip, port))
@@ -152,7 +165,11 @@ impl TcpConnector for EmbassyTcpConnector {
         if !tls {
             return Ok(EmbassyStream::Plain(stream));
         }
-        let buffers = self.tls_buffers.take().ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
+        let buffers = self
+            .tls_buffers
+            .iter_mut()
+            .find_map(Option::take)
+            .ok_or(NetError::Io(ErrorKind::OutOfMemory))?;
         let mut tls = TlsStream::new(stream, buffers.read, buffers.write);
         tls.open(host).await.map_err(NetError::Tls)?;
         Ok(EmbassyStream::Tls(Box::new(tls)))

@@ -103,10 +103,16 @@ RX from <esp_tailscale_ip>:7777: "ping from tailbone"
   control plane public key (`TAILSCALE_CONTROL_KEY`). Update them if Tailscale
   or Let's Encrypt rotates them.
 - `TLS_READ_BUF_SIZE` (5 KiB) must fit the largest TLS record from the control
-  server; the observed maximum is 4,367 bytes. The control server ignores
-  RFC 6066 `max_fragment_length`, so the example logs each new record-size
-  maximum (`TLS record: type=... content_len=...`) to help right-size this
-  buffer. Increase it if you have many peers.
+  and DERP servers; the observed maximum is 4,466 bytes (the DERP certificate
+  chain). The servers ignore RFC 6066 `max_fragment_length`, so the example logs
+  each new record-size maximum (`TLS record: type=... content_len=...`) to help
+  right-size this buffer. Increase it if you have many peers.
+- The heap is tight (128 KiB total). The DERP TLS handshake runs before the
+  `TailboneNode` is boxed so the node allocation is not live alongside the
+  handshake futures, and Wi-Fi dynamic RX buffers are capped at 4. RSA
+  verification of the Let's Encrypt chain (ISRG Root X1 is RSA-4096) needs
+  ~12 KiB of transient heap, so keep these budgets in mind when adding
+  features.
 - `Clock::tai64n()` derives TAI64N timestamps from uptime plus a fixed base.
   WireGuard peers reject non-increasing timestamps, so after a reboot the
   handshake may be rejected until uptime passes the previous boot's uptime.
