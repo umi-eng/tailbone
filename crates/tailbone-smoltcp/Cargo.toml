@@ -35,7 +35,6 @@ smoltcp = { workspace = true, features = [
   "socket-tcp",
   "auto-icmp-echo-reply",
 ] }
-managed.workspace = true
 heapless.workspace = true
 log = "0.4"
 embedded-io-async.workspace = true
@@ -46,8 +45,6 @@ rustls = { workspace = true, optional = true, features = ["ring", "std", "tls12"
 webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
-embassy-executor = { workspace = true, features = ["platform-std", "executor-thread"] }
-embassy-time = { workspace = true, features = ["std", "generic-queue-8"] }
 smoltcp = { workspace = true, features = [
   "std",
   "medium-ip",
