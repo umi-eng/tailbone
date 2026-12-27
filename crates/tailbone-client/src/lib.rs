@@ -19,5 +19,6 @@ pub use control::ControlClientError;
 pub use derp::DerpClient;
 pub use derp::DerpClientError;
 pub use derp::DerpEvent;
+pub use router::DerpDiscoReply;
 pub use router::MagicRouter;
 pub use router::SendPath;

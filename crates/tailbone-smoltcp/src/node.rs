@@ -25,6 +25,7 @@ use tailbone_client::ControlClientError;
 use tailbone_client::ControlUrl;
 use tailbone_client::DerpClient;
 use tailbone_client::DerpClientError;
+use tailbone_client::DerpDiscoReply;
 use tailbone_client::DerpEvent;
 use tailbone_client::MagicRouter;
 use tailbone_client::SendPath;
@@ -1231,13 +1232,19 @@ impl<
         debug!("DERP RX {} bytes", len);
 
         if disco::looks_like_disco(pkt) {
-            let mut ping_buf = [0u8; 160];
-            if let Some((targets, plen)) =
-                self.router.handle_derp_disco(&mut self.peers, &src, pkt, rng, &mut ping_buf)
-            {
-                for ep in targets {
-                    let _ = udp.send_to(&ping_buf[..plen], ep.to_socket_addr()).await;
+            let mut reply_buf = [0u8; 160];
+            match self.router.handle_derp_disco(&mut self.peers, &src, pkt, rng, &mut reply_buf) {
+                Some(DerpDiscoReply::Pong(len)) => {
+                    if let Some(derp) = self.derp.as_mut() {
+                        let _ = derp.send_packet::<()>(&src, &reply_buf[..len]).await;
+                    }
                 }
+                Some(DerpDiscoReply::Ping(targets, len)) => {
+                    for ep in targets {
+                        let _ = udp.send_to(&reply_buf[..len], ep.to_socket_addr()).await;
+                    }
+                }
+                None => {}
             }
             return;
         }
