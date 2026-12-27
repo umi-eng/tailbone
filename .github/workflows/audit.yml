@@ -35,5 +35,18 @@ jobs:
         run: cargo audit
 
       # Outside the workspace, with its own lockfile.
+      #
+      # Both advisories come from embedded-tls 0.19.0's dependency chain and
+      # cannot be fixed by updating the lockfile:
+      # - RUSTSEC-2023-0071 (rsa 0.9.10): embedded-tls requires rsa 0.9; the
+      #   fix is in rsa 0.10, which embedded-tls does not yet support. The
+      #   Marvin attack targets private-key operations, while embedded-tls
+      #   only uses RSA for signature verification.
+      # - RUSTSEC-2026-0387 (crypto-bigint 0.5.5): pulled in by
+      #   elliptic-curve 0.13 (p256/p384/ecdsa), which requires 0.5; the fix
+      #   is only in 0.7.6.
       - name: Audit esp32c3-embassy example lockfile
-        run: cargo audit --file examples/esp32c3-embassy/Cargo.lock
+        run: >-
+          cargo audit --file examples/esp32c3-embassy/Cargo.lock
+          --ignore RUSTSEC-2023-0071
+          --ignore RUSTSEC-2026-0387
