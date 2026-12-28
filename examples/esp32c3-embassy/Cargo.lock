@@ -2398,7 +2398,6 @@ dependencies = [
 name = "tailbone-client"
 version = "0.1.0"
 dependencies = [
- "embassy-futures",
  "embedded-io-async 0.7.0",
  "heapless 0.9.4",
  "managed",
@@ -2435,7 +2434,6 @@ dependencies = [
  "embedded-io-async 0.7.0",
  "heapless 0.9.4",
  "log",
- "managed",
  "smoltcp",
  "tailbone-client",
  "tailbone-proto",
