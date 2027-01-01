@@ -23,7 +23,7 @@ tailbone-smoltcp = { path = "crates/tailbone-smoltcp", default-features = false 
 wg-proto = { version = "0.1", default-features = false }
 wg-smoltcp = { version = "0.1", default-features = false }
 
-smoltcp = { version = "0.13", default-features = false }
+smoltcp = { version = "0.14", default-features = false }
 managed = { version = "0.8", default-features = false }
 heapless = { version = "0.9", default-features = false }
 zeroize = { version = "1.8", default-features = false }
